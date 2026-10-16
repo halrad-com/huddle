@@ -120,18 +120,18 @@ public sealed class ScratchpadDocumentSource : IDocumentSource
             var (repoName, sessionDisplay) = SplitSafeName(safeName);
             var repoRoot = _repos.TryGetValue(repoName, out var def) ? def.Root : null;
 
-            DateTime scratchMtime;
-            try { scratchMtime = File.GetLastWriteTime(scratchpad); } catch { scratchMtime = DateTime.MinValue; }
-
             foreach (var (title, rawPath, note, level) in ParseDocumentsSection(lines))
             {
                 if (level > maxLevel) continue;          // e.g. maxLevel==Output drops Plans
                 if (level == DocLevel.Churn) continue;    // scratchpad source never yields Churn
 
                 var resolved = ResolvePath(rawPath, repoRoot, Path.GetDirectoryName(scratchpad));
+                // A declared doc that no longer exists has no date: it sorts last, the way a
+                // missing repo doc does. Falling back to the scratchpad's mtime made every dead
+                // entry look freshly written each time its session checkpointed.
                 DateTime? ts;
-                try { ts = File.Exists(resolved) ? File.GetLastWriteTime(resolved) : scratchMtime; }
-                catch { ts = scratchMtime; }
+                try { ts = File.Exists(resolved) ? File.GetLastWriteTime(resolved) : null; }
+                catch { ts = null; }
 
                 results.Add(new DocumentEntry(title, resolved, sessionDisplay, repoName, ts, level, note));
             }

@@ -7,7 +7,7 @@
          raised CA1416 - 40 warnings that were CORRECT: the declaration was the lie, not
          the calls. Fixed by telling the truth rather than suppressing the analyser, so
          the warning stays available to catch a genuinely non-portable mistake later. -->
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <!-- The peek overlay is a real window: a DWM thumbnail is composited into a window
          handle and cannot live inside a hosted document, which is why this is WinForms
          and not a web view. In-box in the SDK, no package reference. Cost, accepted

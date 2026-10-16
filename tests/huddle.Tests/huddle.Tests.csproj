@@ -2,7 +2,7 @@
   <PropertyGroup>
     <!-- Must track src/huddle.csproj: a net8.0 test project cannot reference a
          net8.0-windows library. -->
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <!-- Warnings cannot accumulate again. Forty CA1416s built up unnoticed because a
          warning nobody has to act on is a warning everybody stops reading - the landmine
          you forget about. Anything new breaks the build the moment it appears, when the
