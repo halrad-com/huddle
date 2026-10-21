@@ -15,11 +15,10 @@ public class ShellRegistrationTests
         Assert.Equal(@"C:\repos\huddle", p.WorkingDir);
         Assert.EndsWith(@"\Programs\huddle.lnk", p.ShortcutPath);
         Assert.Contains(@"Start Menu", p.ShortcutPath);
-        // The pinnable one. This literal is the user-visible contract: an operator pins
-        // "Huddle Sessions" to the taskbar, and a rename here breaks that pin silently.
-        // Its `--peek` argument is set in Apply, not Plan, so the argument itself stays
-        // operator-smoked by design; the filename does not have to be.
-        Assert.EndsWith(@"\Programs\Huddle Sessions.lnk", p.SwitcherShortcutPath);
+        // Retired 2026-09-05. There is ONE Start-menu entry and it is 'huddle'. This path
+        // is kept only so register/unregister/heal can DELETE a "Huddle Sessions.lnk" left
+        // by an earlier build; nothing writes it any more.
+        Assert.EndsWith(@"\Programs\Huddle Sessions.lnk", p.LegacySwitcherShortcutPath);
     }
 
     [Fact]
@@ -29,6 +28,84 @@ public class ShellRegistrationTests
         Assert.Equal(@"Software\Classes\AppUserModelId\" + ShellRegistration.Aumid, p.AumidKeyPath);
         Assert.Equal(@"Software\Microsoft\Windows\CurrentVersion\App Paths\huddle.exe", p.AppPathsKeyPath);
         Assert.Equal("HALRAD.Huddle", ShellRegistration.Aumid);
+    }
+
+    [Fact]
+    public void Plan_points_the_orchestrator_shortcut_at_conhost_by_default()
+    {
+        var p = ShellRegistration.Plan(@"C:\repos\huddle\publish\huddle.exe", @"C:\repos\huddle");
+        Assert.EndsWith(@"\conhost.exe", p.ShortcutTarget, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(@"C:\repos\huddle\publish\huddle.exe", p.ShortcutArguments);
+        // The icon must keep coming from huddle.exe. If it followed the TARGET the Start
+        // menu would show conhost's icon — the exact bug this setting exists to fix.
+        Assert.Equal(@"C:\repos\huddle\publish\huddle.exe", p.ExePath);
+    }
+
+    [Fact]
+    public void Plan_under_terminal_targets_the_exe_directly()
+    {
+        var p = ShellRegistration.Plan(@"C:\x\huddle.exe", @"C:\x", ConsoleHost.Terminal);
+        Assert.Equal(@"C:\x\huddle.exe", p.ShortcutTarget);
+        Assert.Equal("", p.ShortcutArguments);
+    }
+
+    // Without this, flipping consoleHost is a no-op: the .lnk still EXISTS, so the
+    // startup heal stays quiet and nothing rewrites it.
+    [Fact]
+    public void A_shortcut_pointing_at_the_wrong_host_is_healed()
+    {
+        var check = ShellRegistration.CheckHealth(
+            @"C:\x\huddle.exe", @"C:\x\huddle.exe", @"C:\x",
+            shortcutExists: true, legacySwitcherExists: false,
+            _ => true, _ => true,
+            existingShortcutTarget: @"C:\x\huddle.exe",
+            expectedShortcutTarget: @"C:\Windows\System32\conhost.exe");
+        Assert.True(check.ShouldRegister);
+        Assert.Equal("console host changed", check.Reason);
+    }
+
+    [Fact]
+    public void A_shortcut_already_on_the_right_host_is_left_alone()
+    {
+        var check = ShellRegistration.CheckHealth(
+            @"C:\x\huddle.exe", @"C:\x\huddle.exe", @"C:\x",
+            shortcutExists: true, legacySwitcherExists: false,
+            _ => true, _ => true,
+            existingShortcutTarget: @"C:\Windows\System32\conhost.exe",
+            expectedShortcutTarget: @"c:\windows\system32\CONHOST.EXE");
+        Assert.False(check.ShouldRegister);
+    }
+
+    // The never-hijack refusal, with the host check engaged. Under terminal a second
+    // clone's expected target is its OWN exe, so the first clone's healthy shortcut read as
+    // "console host changed" and was repointed on every launch, ping-ponging between clones.
+    [Theory]
+    [InlineData(@"D:\clone\publish\huddle.exe")]                  // first clone on terminal
+    [InlineData(@"C:\Windows\System32\conhost.exe")]              // first clone on conhost
+    public void A_healthy_registration_pointing_elsewhere_survives_the_host_check(string existingTarget)
+    {
+        var other = @"D:\clone\publish\huddle.exe";
+        var check = ShellRegistration.CheckHealth(
+            @"C:\x\publish\huddle.exe", other, @"D:\clone",
+            shortcutExists: true, legacySwitcherExists: false,
+            _ => true, _ => true,
+            existingShortcutTarget: existingTarget,
+            expectedShortcutTarget: @"C:\x\publish\huddle.exe");
+        Assert.False(check.ShouldRegister);
+    }
+
+    // The build-output refusal outranks the host check: a dotnet-run binary must still
+    // never claim the operator's Start-menu entry, whatever host it would have used.
+    [Fact]
+    public void A_build_output_exe_still_never_claims_the_entry()
+    {
+        var check = ShellRegistration.CheckHealth(
+            @"C:\x\bin\Debug\huddle.exe", null, null,
+            shortcutExists: false, legacySwitcherExists: false,
+            _ => true, _ => true,
+            existingShortcutTarget: @"C:\x\huddle.exe",
+            expectedShortcutTarget: @"C:\Windows\System32\conhost.exe");
+        Assert.False(check.ShouldRegister);
     }
 }
 
@@ -90,7 +167,7 @@ public class ShellRegistrationHealthTests
         string currentExe = Exe, string[]? existingFiles = null, string[]? existingDirs = null)
         => ShellRegistration.CheckHealth(
             currentExe, registeredExe, registeredWorkingDir, shortcutExists,
-            switcherShortcutExists: true,
+            legacySwitcherExists: false,
             p => (existingFiles ?? new[] { Exe }).Contains(p, StringComparer.OrdinalIgnoreCase),
             p => (existingDirs ?? new[] { Root }).Contains(p, StringComparer.OrdinalIgnoreCase));
 
@@ -153,31 +230,34 @@ public class ShellRegistrationHealthTests
     // The second shortcut is the operator's actual route in: it is what gets pinned to
     // the taskbar. A missing one has to heal exactly like a missing first one, or an
     // upgrade from a build that predates it never grows the button.
+    // Inverted 2026-09-05. This used to demand the "Huddle Sessions" entry EXIST; now its
+    // existence is the defect, so a machine that ran an in-between build gets it swept on
+    // the next launch rather than keeping it forever.
     [Fact]
-    public void A_missing_switcher_shortcut_is_healed()
+    public void A_leftover_switcher_shortcut_is_swept()
     {
         var health = ShellRegistration.CheckHealth(
             currentExePath: @"C:\repos\myapp\publish\huddle.exe",
             registeredExe: @"C:\repos\myapp\publish\huddle.exe",
             registeredWorkingDir: @"C:\repos\myapp",
             shortcutExists: true,
-            switcherShortcutExists: false,
+            legacySwitcherExists: true,
             fileExists: _ => true,
             dirExists: _ => true);
 
         Assert.True(health.ShouldRegister);
-        Assert.Contains("switcher", health.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Huddle Sessions", health.Reason, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void With_both_shortcuts_present_nothing_is_rewritten()
+    public void With_only_the_huddle_entry_nothing_is_rewritten()
     {
         var health = ShellRegistration.CheckHealth(
             currentExePath: @"C:\repos\myapp\publish\huddle.exe",
             registeredExe: @"C:\repos\myapp\publish\huddle.exe",
             registeredWorkingDir: @"C:\repos\myapp",
             shortcutExists: true,
-            switcherShortcutExists: true,
+            legacySwitcherExists: false,
             fileExists: _ => true,
             dirExists: _ => true);
 

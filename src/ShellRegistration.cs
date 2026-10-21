@@ -23,22 +23,31 @@ public static class ShellRegistration
     /// <summary>Everything a registration will write, computed pure for tests.</summary>
     public sealed record RegistrationPlan(
         string ExePath, string WorkingDir, string ShortcutPath,
-        string SwitcherShortcutPath,
-        string AumidKeyPath, string AppPathsKeyPath);
+        string LegacySwitcherShortcutPath,
+        string AumidKeyPath, string AppPathsKeyPath,
+        string ShortcutTarget, string ShortcutArguments);
 
-    public static RegistrationPlan Plan(string exePath, string workingDir) => new(
-        exePath,
-        workingDir,
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
-            "Programs", "huddle.lnk"),
-        // The pinnable one. Separate entry rather than a second target on the same
-        // shortcut, because pinning is per-shortcut and the operator pins this one.
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
-            "Programs", "Huddle Sessions.lnk"),
-        AumidKey,
-        AppPathsKey);
+    public static RegistrationPlan Plan(
+        string exePath, string workingDir, string consoleHost = ConsoleHost.Conhost)
+    {
+        var (target, args) = ConsoleHost.Wrap(exePath, "", consoleHost);
+        return new(
+            exePath,
+            workingDir,
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+                "Programs", "huddle.lnk"),
+            // Retired 2026-09-05: there is ONE Start-menu entry and it is 'huddle'. This
+            // path survives only so register/unregister/heal can DELETE a "Huddle
+            // Sessions.lnk" left behind by an earlier build. Never written again.
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+                "Programs", "Huddle Sessions.lnk"),
+            AumidKey,
+            AppPathsKey,
+            target,
+            args);
+    }
 
     // ---- CLI entry points (Program.cs dispatch: --register / --unregister) --------
 
@@ -56,11 +65,15 @@ public static class ShellRegistration
         if (!File.Exists(configPath))
         { log($"register: no config at {configPath} — run --register from your huddle repo root"); return 2; }
 
-        var plan = Plan(exePath, Path.GetDirectoryName(configPath)!);
+        // The setting, not the default. With consoleHost = terminal an explicit --register
+        // used to write a conhost-wrapped shortcut, and with shellRegistration off no heal
+        // ever ran to correct it — ignored on the one path the operator chose on purpose.
+        var consoleHost = PeekLauncher.ReadConsoleHostSetting(configPath);
+        var plan = Plan(exePath, Path.GetDirectoryName(configPath)!, consoleHost);
         Apply(plan, log);
         log($"registered: Start menu 'huddle' -> {plan.ExePath}");
-        log($"            Start menu 'Huddle Sessions' -> {plan.ExePath} --peek  (pin this one)");
         log($"  working dir: {plan.WorkingDir}");
+        log($"  console host: {consoleHost}");
         log("  Win+R / shell 'huddle' resolves via App Paths; re-run --register after moving the repo");
         return 0;
     }
@@ -70,8 +83,8 @@ public static class ShellRegistration
         var plan = Plan("unused", "unused");
         try { if (File.Exists(plan.ShortcutPath)) File.Delete(plan.ShortcutPath); }
         catch (Exception ex) { log($"unregister: could not remove shortcut: {ex.Message}"); }
-        try { if (File.Exists(plan.SwitcherShortcutPath)) File.Delete(plan.SwitcherShortcutPath); }
-        catch (Exception ex) { log($"unregister: could not remove switcher shortcut: {ex.Message}"); }
+        try { if (File.Exists(plan.LegacySwitcherShortcutPath)) File.Delete(plan.LegacySwitcherShortcutPath); }
+        catch (Exception ex) { log($"unregister: could not remove the legacy switcher shortcut: {ex.Message}"); }
         try { Registry.CurrentUser.DeleteSubKeyTree(AumidKey, throwOnMissingSubKey: false); }
         catch (Exception ex) { log($"unregister: could not remove AUMID key: {ex.Message}"); }
         try { Registry.CurrentUser.DeleteSubKeyTree(AppPathsKey, throwOnMissingSubKey: false); }
@@ -123,8 +136,9 @@ public static class ShellRegistration
     /// </summary>
     public static HealthCheck CheckHealth(
         string currentExePath, string? registeredExe, string? registeredWorkingDir,
-        bool shortcutExists, bool switcherShortcutExists,
-        Func<string, bool> fileExists, Func<string, bool> dirExists)
+        bool shortcutExists, bool legacySwitcherExists,
+        Func<string, bool> fileExists, Func<string, bool> dirExists,
+        string? existingShortcutTarget = null, string? expectedShortcutTarget = null)
     {
         if (IsBuildOutput(currentExePath)) return Healthy;
         if (string.IsNullOrEmpty(registeredExe))
@@ -133,7 +147,24 @@ public static class ShellRegistration
         if (string.IsNullOrEmpty(registeredWorkingDir) || !dirExists(registeredWorkingDir))
             return new(true, "registered working dir is gone");
         if (!shortcutExists) return new(true, "Start-menu shortcut missing");
-        if (!switcherShortcutExists) return new(true, "switcher shortcut missing");
+        // Inverted on 2026-09-05. This used to demand the "Huddle Sessions" entry exist;
+        // now its existence is the defect. There is one Start-menu entry and it is
+        // 'huddle', so a leftover from an earlier build gets swept on the next launch.
+        if (legacySwitcherExists) return new(true, "removing the leftover 'Huddle Sessions' entry");
+        // The consoleHost setting changed under an otherwise-healthy registration. Without
+        // this the .lnk still exists, the heal stays silent, and the setting does nothing
+        // until someone runs --register — the command this design notes nobody discovers.
+        // Null on either side means "do not judge": a shortcut we cannot read must not
+        // trigger a rewrite on every launch.
+        // And only for OUR registration. Reaching here proves the entry is healthy, not
+        // that it is ours; under consoleHost = terminal a second clone's expected target is
+        // its own exe, so without this it read the first clone's shortcut as "host changed"
+        // and repointed the operator's Start menu on every launch — the hijack the refusal
+        // above exists to prevent.
+        var ours = string.Equals(registeredExe, currentExePath, StringComparison.OrdinalIgnoreCase);
+        if (ours && expectedShortcutTarget is not null && existingShortcutTarget is not null
+            && !string.Equals(existingShortcutTarget, expectedShortcutTarget, StringComparison.OrdinalIgnoreCase))
+            return new(true, "console host changed");
         return Healthy;
     }
 
@@ -150,14 +181,15 @@ public static class ShellRegistration
     /// exists, and a moved repo fixes itself on next launch. Silent when healthy;
     /// never fatal. Gated by the shellRegistration setting.
     /// </summary>
-    public static void EnsureRegistered(string root, Action<string> log)
+    public static void EnsureRegistered(
+        string root, Action<string> log, string consoleHost = ConsoleHost.Conhost)
     {
         try
         {
             var exePath = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(root)) return;
 
-            var plan = Plan(exePath, root);
+            var plan = Plan(exePath, root, consoleHost);
             string? registeredExe, registeredWorkingDir;
             using (var key = Registry.CurrentUser.OpenSubKey(AppPathsKey))
             {
@@ -166,8 +198,9 @@ public static class ShellRegistration
             }
 
             var check = CheckHealth(exePath, registeredExe, registeredWorkingDir,
-                File.Exists(plan.ShortcutPath), File.Exists(plan.SwitcherShortcutPath),
-                File.Exists, Directory.Exists);
+                File.Exists(plan.ShortcutPath), File.Exists(plan.LegacySwitcherShortcutPath),
+                File.Exists, Directory.Exists,
+                ReadShortcutTarget(plan.ShortcutPath), plan.ShortcutTarget);
             if (!check.ShouldRegister) return;
 
             Apply(plan, log);
@@ -186,9 +219,24 @@ public static class ShellRegistration
     /// continues — a missing shortcut must not cost the App Paths entry.</summary>
     private static void Apply(RegistrationPlan plan, Action<string> log)
     {
+        RemoveLegacySwitcherShortcut(plan, log);
         RegisterAumid(log);
         CreateStartMenuShortcut(plan, log);
         RegisterAppPaths(plan, log);
+    }
+
+    /// <summary>Sweep the retired "Huddle Sessions" entry. Any machine that ran a build
+    /// between 6f18c49 and this one has one; it is not written any more, so without this
+    /// it would sit in the Start menu forever with nothing owning it.</summary>
+    private static void RemoveLegacySwitcherShortcut(RegistrationPlan plan, Action<string> log)
+    {
+        try
+        {
+            if (!File.Exists(plan.LegacySwitcherShortcutPath)) return;
+            File.Delete(plan.LegacySwitcherShortcutPath);
+            log("register: removed the retired 'Huddle Sessions' Start-menu entry");
+        }
+        catch (Exception ex) { log($"register: could not remove 'Huddle Sessions': {ex.Message}"); }
     }
 
     private static void RegisterAumid(Action<string> log)
@@ -224,30 +272,41 @@ public static class ShellRegistration
             var shortcut = shell.CreateShortcut(plan.ShortcutPath);
             try
             {
-                shortcut.TargetPath = plan.ExePath;
+                shortcut.TargetPath = plan.ShortcutTarget;
+                shortcut.Arguments = plan.ShortcutArguments;
                 shortcut.WorkingDirectory = plan.WorkingDir;
                 shortcut.Description = "Claude Huddle — session orchestrator";
+                // Pinned to the EXE, never to the target. Under conhost the target is
+                // conhost.exe, and an icon that followed the target would show conhost's
+                // — the same missing-icon bug this setting exists to fix.
                 shortcut.IconLocation = plan.ExePath + ",0";
                 shortcut.Save();
                 SetShortcutAumid(plan.ShortcutPath, Aumid);
-
-                var switcher = shell.CreateShortcut(plan.SwitcherShortcutPath);
-                try
-                {
-                    switcher.TargetPath = plan.ExePath;
-                    switcher.Arguments = "--peek";
-                    switcher.WorkingDirectory = plan.WorkingDir;
-                    switcher.Description = "Huddle sessions — thumbnail switcher";
-                    switcher.IconLocation = plan.ExePath + ",0";
-                    switcher.Save();
-                    SetShortcutAumid(plan.SwitcherShortcutPath, Aumid);
-                }
-                finally { Marshal.ReleaseComObject(switcher); }
             }
             finally { Marshal.ReleaseComObject(shortcut); }
         }
         catch (Exception ex) { log($"register: could not create shortcut: {ex.Message}"); }
         finally { Marshal.ReleaseComObject(shell); }
+    }
+
+    /// <summary>The TargetPath a .lnk currently carries, or null when it cannot be read.
+    /// Null means "do not judge": a shortcut we cannot inspect must not trigger a rewrite
+    /// on every launch.</summary>
+    private static string? ReadShortcutTarget(string shortcutPath)
+    {
+        if (!File.Exists(shortcutPath)) return null;
+        var shellType = Type.GetTypeFromProgID("WScript.Shell");
+        if (shellType == null) return null;
+        dynamic? shell = null;
+        try
+        {
+            shell = Activator.CreateInstance(shellType)!;
+            var lnk = shell.CreateShortcut(shortcutPath);
+            try { return (string?)lnk.TargetPath; }
+            finally { Marshal.ReleaseComObject(lnk); }
+        }
+        catch { return null; }
+        finally { if (shell != null) Marshal.ReleaseComObject(shell); }
     }
 
     /// <summary>AUMID onto the .lnk via IPropertyStore — verbatim from the prototype;

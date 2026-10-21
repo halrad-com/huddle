@@ -37,6 +37,32 @@ public static class PeekLauncher
         return false;
     }
 
+    /// <summary>
+    /// The consoleHost setting, read the way the orchestrator reads it. The launcher is
+    /// dispatched before config load (Program.cs), so it uses HuddleConfig.ReadSettings
+    /// rather than booting the whole config — the same loader rules, not a second copy of
+    /// them. Never throws: an absent, unreadable or refused config falls back to the
+    /// catalog default, because a click must not fail over a setting.
+    /// </summary>
+    public static string ReadConsoleHostSetting(string configPath)
+    {
+        try
+        {
+            var host = HuddleConfig.ReadSettings(configPath)?.Get("consoleHost").Value?.Trim();
+            return ConsoleHost.IsValid(host) ? host!.ToLowerInvariant() : ConsoleHost.Conhost;
+        }
+        catch { return ConsoleHost.Conhost; }
+    }
+
+    /// <summary>
+    /// What the start-one branch hands the huddle it starts: the config this launcher
+    /// resolved, by full path. It used to pass nothing and rely on the working directory,
+    /// so <c>huddle --config D:\x\alt.json --peek</c> on a cold machine started an
+    /// orchestrator on <c>D:\x\huddle.json</c> — or templated a new one — instead of alt.json.
+    /// </summary>
+    public static string StartArguments(string configPath) =>
+        "--config " + ConsoleHost.QuoteArg(configPath);
+
     public static int Run(string[] args, Action<string> log)
     {
         try
@@ -70,8 +96,16 @@ public static class PeekLauncher
                     if (string.IsNullOrEmpty(exe))
                     { log("peek: cannot determine the running exe path"); return 3; }
 
-                    Process.Start(new ProcessStartInfo(exe)
+                    // Same host the Start-menu shortcut uses. Without this, clicking the
+                    // pinned button on a cold machine starts an instance under whatever
+                    // host Windows picks — and under Terminal that instance owns no
+                    // window, so it has no taskbar icon while a shortcut-launched one
+                    // does. One setting, both paths.
+                    var (file, launchArgs) = ConsoleHost.Wrap(
+                        exe, StartArguments(configPath), ReadConsoleHostSetting(configPath));
+                    Process.Start(new ProcessStartInfo(file)
                     {
+                        Arguments = launchArgs,
                         UseShellExecute = true,
                         WorkingDirectory = configDir,
                     });

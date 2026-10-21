@@ -198,7 +198,8 @@ public static class ProjectMap
     {
         var s = (status ?? "").Trim().ToLowerInvariant();
         if (s.Contains("eol") || s.Contains("legacy")) return 4;   // bottom
-        if (s.StartsWith("active")) return 0;                       // top
+        // "executing" is a sprint in flight (store-v3) — active work, not an unknown status.
+        if (s.StartsWith("active") || s.StartsWith("executing")) return 0;   // top
         if (s.StartsWith("research")) return 1;
         if (s.StartsWith("release") || s.StartsWith("shipped")) return 2;
         return 3;                                                   // unknown/other: above EOL

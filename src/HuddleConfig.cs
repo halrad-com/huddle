@@ -154,7 +154,7 @@ public class HuddleConfig
 
     /// <summary>The nine pre-settings top-level keys, as strings, ONLY when the JSON
     /// actually carried them. Used as the legacy fallback tier.</summary>
-    public Dictionary<string, string> LegacyTopLevelValues(JsonElement root)
+    public static Dictionary<string, string> LegacyTopLevelValues(JsonElement root)
     {
         var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var def in SettingsCatalog.All)
@@ -224,8 +224,34 @@ public class HuddleConfig
         var label = Path.GetFileName(path);
         var loaded = SettingsLoader.Load(cfg.SettingsRaw, label);
         if (loaded.Errors.Count > 0) throw new SettingsException(loaded.Errors);
-        cfg.Settings = SettingsResolver.Resolve(loaded.Values, cfg.LegacyTopLevelValues(doc.RootElement));
+        cfg.Settings = SettingsResolver.Resolve(loaded.Values, LegacyTopLevelValues(doc.RootElement));
         return cfg;
+    }
+
+    /// <summary>
+    /// The resolved settings of a huddle.json WITHOUT loading the rest of it, for the code
+    /// that runs before config load: the peek launcher, the console-host relaunch, and
+    /// --register. Same document options, same block validation, same legacy tier as
+    /// <see cref="Load"/>, so a setting cannot read one way there and another way in the
+    /// orchestrator — the peek reader once matched "consoleHost" case-sensitively, skipped
+    /// the legacy tier and choked on comments, so a config the orchestrator read as
+    /// "terminal" relaunched huddle into conhost on every launch. Null when the file is
+    /// absent, unreadable, or its settings are refused; the caller picks its own fallback.
+    /// </summary>
+    public static ResolvedSettings? ReadSettings(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path), ReadOptions);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            JsonElement? block = root.TryGetProperty("settings", out var b) ? b : null;
+            var loaded = SettingsLoader.Load(block, Path.GetFileName(path));
+            if (loaded.Errors.Count > 0) return null;
+            return SettingsResolver.Resolve(loaded.Values, LegacyTopLevelValues(root));
+        }
+        catch { return null; }
     }
 
     public string ResolveClaudePath()

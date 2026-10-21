@@ -12,6 +12,27 @@ class Program
 
     static int Main(string[] args)
     {
+        // A relaunched child (see ConsoleHostRelaunch) lives in a conhost window that closes
+        // the instant it returns. Its startup failures — a refused huddle.json, a missing
+        // config, no claude on PATH — would flash past unread while the parent tab had
+        // already reported success. So the child holds its window open on failure; every
+        // other launch behaves exactly as before.
+        try
+        {
+            var code = Run(args);
+            ConsoleHostRelaunch.HoldWindowIfFailed(code);
+            return code;
+        }
+        catch (Exception ex) when (ConsoleHostRelaunch.IsRelaunchedChild)
+        {
+            Console.Error.WriteLine(ex);
+            ConsoleHostRelaunch.HoldWindowIfFailed(1);
+            return 1;
+        }
+    }
+
+    static int Run(string[] args)
+    {
         // Before any output, in every mode. The console defaults to the system ANSI
         // codepage, which turns the status row's warning sign into a bare "?" that
         // reads as part of the message. No BOM, so redirecting stdout stays clean.
@@ -25,6 +46,26 @@ class Program
         // overlay opens on whichever monitor the cursor is on, and those can differ.
         try { System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2); }
         catch { /* older shell or already latched: the overlay still works, just softer */ }
+
+        // Windows spelling in, canonical spelling onward — and REFUSE anything that looks
+        // like an option but is not one. This guard exists because falling through was
+        // catastrophic rather than merely untidy: `huddle -unregister` (one hyphen) missed
+        // every exact-match below, started the orchestrator, and REGISTERED — the opposite
+        // of the request, silently, exit 0, at the moment the operator was cleaning up.
+        // `--help` was not a flag either, so asking for help booted an orchestrator and
+        // wrote two Start-menu shortcuts and two registry keys. Refuse first, dispatch after.
+        args = CliArgs.Normalize(args);
+        var unknownOption = CliArgs.UnknownOption(args);
+        if (unknownOption != null)
+        {
+            Console.Error.WriteLine(unknownOption);
+            return 2;
+        }
+        if (CliArgs.HelpRequested(args))
+        {
+            Console.WriteLine(CliArgs.Usage());
+            return 0;
+        }
 
         // Helper-process mode. The parent huddle's PromptInjector.Inject
         // spawns `huddle.exe --inject <pid> <b64utf8text>` as a throwaway
@@ -132,6 +173,28 @@ class Program
         // silently boot a second orchestrator (S3).
         if (SettingsCli.FindVerb(args) != null)
             return SettingsCli.Run(args, Console.WriteLine);
+
+        // Every dispatch above has had its chance. What remains boots the orchestrator, and
+        // the orchestrator takes a config path and nothing else — so a token still here is
+        // one huddle did NOT act on, and acting as though it had is the fall-through that
+        // used to register on `huddle /inject 1234` or `huddle --UNREGISTER`. Refuse it.
+        var unhandled = CliArgs.Unhandled(args);
+        if (unhandled != null)
+        {
+            Console.Error.WriteLine(unhandled);
+            return 2;
+        }
+
+        // Double-click huddle.exe and you should get a window with huddle's icon on it.
+        // Under Windows Terminal you get neither: the window belongs to the shared
+        // WindowsTerminal process, huddle owns none, so there is no taskbar button for the
+        // icon to land on. No shortcut can fix that — a shortcut only shapes launches
+        // through itself, and clicking the exe goes straight to the machine's default host.
+        // So: relaunch under conhost and let this process go. Placed AFTER every flag
+        // dispatch above, so --register/--peek/--settings still do their one thing and
+        // exit, and before the console is dressed below, so nothing is drawn twice.
+        if (ConsoleHostRelaunch.TryRelaunch(args, ConsoleUI.Log))
+            return 0;
 
         // Enable VT processing so OSC 8 hyperlinks (docs/history listings) work when
         // huddle runs under legacy conhost. When the console can't do VT, fall back
@@ -297,7 +360,7 @@ class Program
         // running it the registration. Writes only when absent or broken, never
         // hijacks another clone's entry, never fails startup.
         if (config.Settings.Bool("shellRegistration"))
-            ShellRegistration.EnsureRegistered(configDir, ConsoleUI.Log);
+            ShellRegistration.EnsureRegistered(configDir, ConsoleUI.Log, config.Settings.Get("consoleHost").Value);
 
         // Create components
         var contextWriter = config.Settings.Bool("contextFile") ? new ContextWriter(dataDir, ConsoleUI.Log) : null;

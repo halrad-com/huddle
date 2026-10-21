@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 
 namespace Huddle;
 
@@ -56,13 +56,22 @@ public class ConsoleUI
     public PeekHotkeySwitch? PeekHotkeys { get; set; }
 
     private IDocumentSource? _docSource;
-    private readonly IDocumentOpener _docOpener = new ShellDocumentOpener();
+    private IDocumentOpener _docOpener = new ShellDocumentOpener();
+
+    /// <summary>Replaces the scratchpad + filesystem + git document sources (tests).</summary>
+    public IDocumentSource DocumentSource { set => _docSource = value; }
+
+    /// <summary>Replaces the OS file-handler opener (tests).</summary>
+    public IDocumentOpener DocumentOpener { set => _docOpener = value; }
     private List<DocumentEntry> _lastDocs = new();
     // Active after a `find` run: translates shared display numbers to backing lists.
     // Null whenever the last listing came from plain docs/history (legacy numbering).
     private FindMap? _findMap;
     private int _docsPageOffset;                 // next entry index for `docs more`
     private const int DocsPageSize = 10;
+    // What a bare Enter continues: the docs or history listing printed last, while it has
+    // more to show. Null otherwise, and then Enter does nothing, as it always did.
+    private Action? _continueListing;
 
     // huddle root = the directory holding logs/ (DataDir), i.e. where huddle.json lives.
     private IDocumentSource DocSource => _docSource ??= new CompositeDocumentSource(
@@ -367,10 +376,21 @@ public class ConsoleUI
     public CommandResult HandleCommand(string input)
     {
         var parts = input.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) return CommandResult.Continue;
+        if (parts.Length == 0)
+        {
+            // A bare Enter pages the last listing, the way `more` and `less` do, so browsing
+            // docs is not a typed `docs more` every ten rows.
+            _continueListing?.Invoke();
+            return CommandResult.Continue;
+        }
 
         var cmd = parts[0].ToLowerInvariant();
         var arg = parts.Length > 1 ? parts[1].Trim() : "";
+
+        // Any other command moves on from the listing, so a later Enter never pages
+        // something scrolled away. `open` is the exception: list, open one, keep browsing.
+        if (cmd != "open")
+            _continueListing = null;
 
         switch (cmd)
         {
@@ -836,13 +856,14 @@ public class ConsoleUI
             Console.ForegroundColor = ConsoleColor.White;
             Console.Write("  docs <kw>   ");
             Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("filter by folder / title / repo — e.g. 'docs reference', 'docs specs'");
+            Console.WriteLine("every word, any order, in title / path / note / repo — best match first; \"quote\" a phrase");
             Console.ForegroundColor = ConsoleColor.White;
             Console.Write("  docs -1w    ");
             Console.ForegroundColor = ConsoleColor.DarkGray;
             Console.WriteLine("time window — -Nh / -Nd / -Nw (combinable: 'docs plans -1d')");
-            Console.WriteLine("  docs more   next 10 entries of the last listing");
+            Console.WriteLine("  Enter       next page of the last listing (or 'docs more')");
             Console.WriteLine("  open <n>    open the nth entry from the last listing");
+            Console.WriteLine("  open <kw>   search like 'docs <kw>' and open the match when there is only one");
         }
         finally { Console.ResetColor(); }
     }
@@ -850,8 +871,9 @@ public class ConsoleUI
     // `docs [output|plans|churn] [@repo] [<keyword>] [-<N><h|d|w>]` — list documents, newest first.
     //   level    optional first token: output (default) | plans | churn.
     //   @repo    restrict to one repo; aliases resolve (@app -> myapp).
-    //   keyword  free text; matches title / path / repo / session (folder names work:
-    //            `docs reference`, `docs specs`). Slashes normalize, so `docs /plans/` works.
+    //   keyword  words, matched in any order across title / path / note / repo / session and
+    //            ranked best first (DocsQuery); "quoted" keeps a phrase whole. Folder names
+    //            work (`docs reference`, `docs specs`); slashes normalize (`docs /plans/`).
     //   window   -1d / -2w / -12h — keep only docs touched within that span.
     // Bare `docs` is curated quiet (home repo + cross-repo reference tier only); ANY filter
     // searches every discovered + declared doc.
@@ -876,6 +898,51 @@ public class ConsoleUI
         }
         _findMap = null;
 
+        var q = SelectDocs(a);
+        _lastDocs = q.Docs;
+
+        if (_lastDocs.Count == 0)
+        {
+            var qual = q.Qualifiers();
+            if (qual.Length > 0)
+                Log($"No documents {qual}.");
+            else
+                Log(q.Level == DocLevel.Output
+                    ? "No documents declared. Sessions record artifacts in a '## Documents' scratchpad section."
+                    : "No documents at this level.");
+            return;
+        }
+
+        _docsPageOffset = 0;
+        PrintDocsPage();
+        if (q.Hidden.Count > 0)
+            PrintHiddenFooter(q.Hidden);
+        var summary = $"{_lastDocs.Count} document(s)";
+        if (q.Repo != null) summary += $" in {q.Repo}";
+        if (q.Keyword.Length > 0) summary += $" matching '{q.Keyword}'";
+        if (q.Window != null) summary += $" in the last {q.Window}";
+        Log($"{summary}. Use 'open <n>' to open one.");
+    }
+
+    /// <summary>What a <c>docs</c> argument selected, and the filters that selected it.</summary>
+    private sealed record DocsSelection(
+        List<DocumentEntry> Docs, List<DocumentEntry> Hidden, DocLevel Level,
+        string? Repo, string Keyword, string? Window)
+    {
+        public string Qualifiers()
+        {
+            var qual = new List<string>();
+            if (Repo != null) qual.Add($"in repo '{Repo}'");
+            if (Keyword.Length > 0) qual.Add($"matching '{Keyword}'");
+            if (Window != null) qual.Add($"in the last {Window}");
+            return string.Join(" ", qual);
+        }
+    }
+
+    // The docs an argument selects, best match first. Shared by `docs` and `open <words>`,
+    // so the two can never disagree about what a keyword finds.
+    private DocsSelection SelectDocs(string a)
+    {
         // Parse: optional leading level token; @repo, time-window, and keyword tokens in any order.
         var tokens = a.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var level = DocLevel.Output;
@@ -918,37 +985,7 @@ public class ConsoleUI
             docs = docs.Where(e => string.Equals(e.Repo, repoFilter, StringComparison.OrdinalIgnoreCase));
         if (cutoff.HasValue)
             docs = docs.Where(e => e.Timestamp.HasValue && e.Timestamp.Value >= cutoff.Value);
-        if (keyword.Length > 0)
-        {
-            var k = keyword.Replace('\\', '/');
-            docs = docs.Where(e => Matches(e, k));
-        }
-        _lastDocs = docs.ToList();
-
-        if (_lastDocs.Count == 0)
-        {
-            var qual = new List<string>();
-            if (repoFilter != null) qual.Add($"in repo '{repoFilter}'");
-            if (keyword.Length > 0) qual.Add($"matching '{keyword}'");
-            if (window != null) qual.Add($"in the last {window}");
-            if (qual.Count > 0)
-                Log($"No documents {string.Join(" ", qual)}.");
-            else
-                Log(level == DocLevel.Output
-                    ? "No documents declared. Sessions record artifacts in a '## Documents' scratchpad section."
-                    : "No documents at this level.");
-            return;
-        }
-
-        _docsPageOffset = 0;
-        PrintDocsPage();
-        if (hidden.Count > 0)
-            PrintHiddenFooter(hidden);
-        var summary = $"{_lastDocs.Count} document(s)";
-        if (repoFilter != null) summary += $" in {repoFilter}";
-        if (keyword.Length > 0) summary += $" matching '{keyword}'";
-        if (window != null) summary += $" in the last {window}";
-        Log($"{summary}. Use 'open <n>' to open one.");
+        return new DocsSelection(DocsQuery.Rank(docs, keyword), hidden, level, repoFilter, keyword, window);
     }
 
     private const int FindGroupCap = 10;
@@ -1163,12 +1200,13 @@ public class ConsoleUI
         }
         _docsPageOffset = end;
         var remaining = _lastDocs.Count - end;
+        _continueListing = remaining > 0 ? () => { _findMap = null; PrintDocsPage(); } : null;
         if (remaining > 0)
         {
             try
             {
                 Console.ForegroundColor = ConsoleColor.DarkGray;
-                Console.WriteLine($"  … {remaining} more — 'docs more' for the next {Math.Min(DocsPageSize, remaining)}, 'open <n>' to open");
+                Console.WriteLine($"  … {remaining} more — Enter for the next {Math.Min(DocsPageSize, remaining)}, 'open <n>' to open");
             }
             finally { Console.ResetColor(); }
         }
@@ -1231,16 +1269,18 @@ public class ConsoleUI
     }
 
     // Keyword match across the fields a human would search; path slashes pre-normalized.
-    private static bool Matches(DocumentEntry e, string k) =>
-        (e.Title?.Contains(k, StringComparison.OrdinalIgnoreCase) ?? false) ||
-        (e.Path?.Replace('\\', '/').Contains(k, StringComparison.OrdinalIgnoreCase) ?? false) ||
-        (e.Note?.Contains(k, StringComparison.OrdinalIgnoreCase) ?? false) ||
-        (e.Repo?.Contains(k, StringComparison.OrdinalIgnoreCase) ?? false) ||
-        (e.SourceSession?.Contains(k, StringComparison.OrdinalIgnoreCase) ?? false);
-
     // `open <n>` — open the nth entry from the most recent `docs` listing.
+    // `open <words>` — search the way `docs <words>` does, and open the match when there is
+    // only one; several matches are listed best first, so `open <n>` finishes the job.
     private void HandleOpen(string arg)
     {
+        var trimmed = arg.Trim();
+        if (trimmed.Length > 0 && !int.TryParse(trimmed, out _))
+        {
+            OpenByQuery(trimmed);
+            return;
+        }
+
         if (_findMap != null)
         {
             if (!int.TryParse(arg.Trim(), out var fn) || _findMap.Resolve(fn) is not { } slot)
@@ -1279,6 +1319,31 @@ public class ConsoleUI
         var entry = _lastDocs[n - 1];
         if (_docOpener.Open(entry.Path, Log))
             Log($"open: {entry.Path}");
+    }
+
+    private void OpenByQuery(string words)
+    {
+        _findMap = null;
+        var q = SelectDocs(words);
+        _lastDocs = q.Docs;
+        _docsPageOffset = 0;
+
+        if (q.Docs.Count == 0)
+        {
+            var qual = q.Qualifiers();
+            Log(qual.Length > 0 ? $"No documents {qual}." : "No documents at this level.");
+            return;
+        }
+        if (q.Docs.Count == 1)
+        {
+            var only = q.Docs[0];
+            if (_docOpener.Open(only.Path, Log))
+                Log($"open: {only.Title} — {only.Path}");
+            return;
+        }
+
+        PrintDocsPage();
+        Log($"{q.Docs.Count} documents match '{words}', best first. Use 'open <n>' to open one.");
     }
 
     // ---- `history` — list past sessions from Claude Code transcripts ----------
@@ -1601,31 +1666,37 @@ public class ConsoleUI
         }
 
         var claims = ReadActiveClaims();
+        var rows = projects.Select(p => new ProjectRow(
+            p,
+            _manager.Instances.Values.Count(i => i.IsAlive &&
+                string.Equals(i.Project, p.Slug, StringComparison.OrdinalIgnoreCase)),
+            claims.Count(c => string.Equals(c.Project, p.Slug, StringComparison.OrdinalIgnoreCase))))
+            .ToList();
+
         Log($"{projects.Count} project(s):");
-        foreach (var p in projects)
+        // Continuation lines skip Log's "[HH:mm:ss] " so they stay under the columns they
+        // annotate; printing them with a fixed indent of their own is what misaligned them.
+        var stamp = new string(' ', "[00:00:00] ".Length);
+        foreach (var line in ProjectListing.Lines(rows))
         {
-            var live = _manager.Instances.Values.Count(i => i.IsAlive &&
-                string.Equals(i.Project, p.Slug, StringComparison.OrdinalIgnoreCase));
-            var held = claims.Count(c => string.Equals(c.Project, p.Slug, StringComparison.OrdinalIgnoreCase));
-
-            var extras = "";
-            if (p.MapOnly) extras += "  (map-only — no project.md found)";
-            else
+            switch (line.Kind)
             {
-                if (p.SprintId != null) extras += $"  sprint {p.SprintId}" + (p.SprintVersion != null ? $" ({p.SprintVersion})" : "");
-                if (live > 0) extras += $"  {live} live";
-                if (held > 0) extras += $"  {held} claim(s)";
-                if (p.MapNotes != null || p.MapLinks.Count > 0) extras += "  map";
-                var moreRepos = p.Repos.Count - 1;
-                if (moreRepos > 0) extras += $"  +{moreRepos} repo(s)";
-            }
-
-            Log($"  {p.Slug,-14} {p.Status,-8} {p.Title}  ({(p.MapOnly ? "-" : p.HomeRepo)}){extras}");
-            if (p.Warning != null)
-            {
-                Console.ForegroundColor = ConsoleColor.Yellow;
-                Console.WriteLine($"                 ! {p.Warning}");
-                Console.ResetColor();
+                case ListingLineKind.Break:
+                    Console.WriteLine();
+                    break;
+                case ListingLineKind.Header:
+                case ListingLineKind.Detail:
+                case ListingLineKind.Warning:
+                    try
+                    {
+                        Console.ForegroundColor = line.Kind == ListingLineKind.Warning ? ConsoleColor.Yellow : ConsoleColor.DarkGray;
+                        Console.WriteLine(stamp + "  " + line.Text);
+                    }
+                    finally { Console.ResetColor(); }
+                    break;
+                default:
+                    Log("  " + line.Text);
+                    break;
             }
         }
         Log("Use 'project <slug>' for detail.");
@@ -2106,12 +2177,13 @@ public class ConsoleUI
         }
         _historyPageOffset = end;
         var remaining = _lastHistory.Count - end;
+        _continueListing = remaining > 0 ? () => { _findMap = null; PrintHistoryPage(); } : null;
         if (remaining > 0)
         {
             try
             {
                 Console.ForegroundColor = ConsoleColor.DarkGray;
-                Console.WriteLine($"  … {remaining} more — 'history more' for the next {Math.Min(HistoryPageSize, remaining)}");
+                Console.WriteLine($"  … {remaining} more — Enter for the next {Math.Min(HistoryPageSize, remaining)}");
             }
             finally { Console.ResetColor(); }
         }

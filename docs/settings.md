@@ -66,6 +66,7 @@ settings system is broken.
 | `taskAckMinutes` | int | 1..1440 | `15` | live | unacked task escalates after this |
 | `transcriptMaxScan` | int | 10..1000 | `100` | live | transcripts scanned by `history` / `find` |
 | `shellRegistration` | bool | | `true` | startup | keep the Start-menu entry registered and healed |
+| `consoleHost` | text | `conhost` \| `terminal` | `conhost` | startup | console host for huddle's own window |
 | `commitAudit` | bool | | `true` | live | report commits touching files nobody claimed |
 | `scratchpadInjectChars` | int | 0..1048576 | `8192` | live | scratchpad tail injected at spawn, section-aligned; `0` = whole file |
 | `peekHotkey` | text | | `Win+Alt+H` * | live | peek switcher chord; unset tries `Win+Alt+H`, `Ctrl+Alt+F12`, `Ctrl+Alt+F9`, `Ctrl+Alt+0` in order |
@@ -79,6 +80,34 @@ tries a **list** of chords in order and binds the first Windows grants; the colu
 first of them, because a column ten characters wide cannot hold four chords and a display
 default the operator can actually press beats one that is a sentence. The full list is in
 the help text beside it, and in the section below.
+
+### `consoleHost`
+
+`conhost` (default) or `terminal`. Which console host huddle's own window runs under. Four
+places honour it: the Start-menu shortcut, `huddle /register`, the pinned switcher's
+start-one branch, and huddle itself at startup.
+
+That last one is the one you will notice. Started any other way — double-clicking the exe,
+or typing `huddle` in a Windows Terminal tab — huddle checks who owns its console and, under
+`conhost`, reopens itself in a conhost window. The tab it left says so, with the command
+to stop it (`huddle /set consoleHost terminal`). If that window's huddle fails at startup,
+it stays open with the exit code instead of closing on the error. Scripts are never
+relaunched: with stdin redirected huddle stays where it is.
+
+The default is the host that **works**, not the machine's preference. Under Windows
+Terminal a console process owns no top-level window — the window belongs to the shared
+`WindowsTerminal` process — so huddle gets no taskbar button and its embedded icon never
+shows. Measured: the same build reports `MainWindowHandle` 0 under Terminal and a real
+handle under conhost. Set it to `terminal` if you would rather huddle opened as a Terminal
+tab and do not care about the icon.
+
+Changing it re-registers the Start-menu shortcut on the next launch, and the startup line
+names the reason: `Shell entry: registered 'huddle' in the Start menu (console host
+changed)`. The shortcut's icon stays pinned to `huddle.exe` rather than to its target,
+since following the target would show conhost's icon instead.
+
+Scope: huddle's own window only. Session consoles belong to `SessionManager` and are
+untouched, and huddle never edits the machine's own default-terminal setting.
 
 ### `peekHotkey`
 

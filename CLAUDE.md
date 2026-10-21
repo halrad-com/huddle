@@ -4,7 +4,9 @@ Claude Code session orchestrator.
 
 ## Project
 
-- **Type:** .NET 8.0 Console Application (C#)
+- **Type:** .NET 10 Console Application (C#) — `net10.0-windows`, src and tests
+  alike. `global.json` pins the SDK to 10.0.401 (`rollForward: latestPatch`,
+  no prerelease) so `dotnet` cannot resolve a newer preview SDK by accident.
 - **Status:** Working — daily-driver orchestrator for multi-session Claude Code work on Windows. v2 (WPF + stream-JSON) is a parallel codebase under active development on `feat/v2-protocol`.
 - **Dependencies:** None beyond .NET BCL (System.Text.Json, System.Diagnostics.Process)
 - **Design:** See README.md for an intro, DESIGN.md for deep reference.

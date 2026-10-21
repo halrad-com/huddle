@@ -30,6 +30,11 @@ public static class SettingsCatalog
         new SettingDef("taskAckMinutes",          SettingKind.Int,  1, 1440,  SettingApplies.Live,    "15",     "unacked task escalates after this"),
         new SettingDef("transcriptMaxScan",       SettingKind.Int,  10, 1000, SettingApplies.Live,    "100",    "transcripts scanned by history / find"),
         new SettingDef("shellRegistration",       SettingKind.Bool, 0, 0,     SettingApplies.Startup, "true",   "keep the Start-menu entry registered and healed"),
+        // Startup, and deliberately defaulted to the host that WORKS rather than to the
+        // machine's preference. Under Windows Terminal a console process owns no window,
+        // so huddle gets no taskbar button and no icon — the operator-visible symptom
+        // that produced this setting. See ConsoleHost for the measurement.
+        new SettingDef("consoleHost",             SettingKind.Text, 0, 0,     SettingApplies.Startup, "conhost", "console host for huddle's own window; conhost | terminal"),
         new SettingDef("commitAudit",             SettingKind.Bool, 0, 0,     SettingApplies.Live,    "true",   "report commits touching files nobody claimed"),
         // Bounds the PUSH only: the scratchpad file is untouched and `find` searches all
         // of it. Read at every spawn, so Live. 0 restores the whole-file injection.
@@ -169,6 +174,14 @@ public static class SettingsLoader
             // takes the rest of the line), so the spacing the operator typed must not end
             // up in the file and in every display of it.
             value = string.Join(",", parsed);
+            return true;
+        }
+        if (def.Key == "consoleHost")
+        {
+            var host = s.Trim();
+            if (!ConsoleHost.IsValid(host))
+            { why = $"must be \"{ConsoleHost.Conhost}\" or \"{ConsoleHost.Terminal}\", got \"{host}\""; return false; }
+            value = host.ToLowerInvariant();
             return true;
         }
         value = s.Trim();

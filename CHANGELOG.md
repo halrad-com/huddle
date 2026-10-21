@@ -13,6 +13,91 @@ is the source of truth, the handle is just for reading.
 day: start a new day block at the top of the file. Never rewrite a shipped entry.
 History from before this file lives in the git commit log.
 
+## 2026-10-20
+
+### 2026-10-20.4 — `projects`: a status detail sits under its title — (commit below)
+
+**Better.** The continuation line from 2026-10-20.3 (a status's parenthetical, or a warning)
+started under the status column, where a lone line between rows read as a stray row. It now
+starts under the title, as that row's subtitle.
+
+### 2026-10-20.3 — `projects` lines up — (commit below)
+
+**Better.** The `projects` listing is a table whose columns line up. Each row used to be one
+string with fixed pads, so a 15-character slug (`slphantomremote`) or a status like `executing
+(T01–T03 authorized …; publication gated)` pushed the rest of its row out of line, and no two rows
+agreed on where a column began.
+
+- Columns (project, status, repo, sprint, flags) are as wide as their widest entry, under a dim
+  header. The title, the one free-length field, comes last so it cannot push anything.
+- A status's parenthetical goes on its own line under the status column. A warning goes there
+  too: it used to print with an indent of its own that matched nothing.
+- A blank line separates the tiers (active, released, other, legacy). A title that only repeats
+  the slug is left out, and an empty status shows `—`.
+- `executing` sorts with active work; it used to fall into the unknown tier below the released
+  projects.
+
+### 2026-10-20.2 — Finding a doc: Enter pages, words match in any order, `open <words>` — (commit below)
+
+**Better.** Looking for a doc used to mean reading page after page. Ten rows at a time, a typed
+`docs more` for each further ten, and a keyword matched as one exact phrase:
+`docs console host design` found nothing unless those words sat side by side, in that order, so
+adding a word to narrow a search usually emptied it.
+
+- **Enter shows the next page** of the last `docs` or `history` listing, the way `more` does.
+  `docs more` still works. Any other command ends the paging; `open <n>` does not, so you can
+  list, open one, and keep browsing.
+- **Words match in any order**, across title, path, note, repo and session, and every word must
+  appear somewhere. A `"quoted phrase"` still matches as a phrase.
+- **Best match first.** A word in the title outranks one in the path, which outranks one found
+  only in the note, repo or session name. Ties stay newest first.
+- **`open <words>`** searches the way `docs <words>` does and opens the doc straight away when
+  exactly one matches. When several match it lists them best first, and `open <n>` picks one.
+
+**Fix.** Clicking the pinned switcher with no huddle running dropped `--config`: the instance it
+started loaded `huddle.json` from the config's folder, not the file that was named. It now gets
+the resolved config by full path.
+
+### 2026-10-20.1 — The circulation desk answers again, and nothing unhandled boots huddle — (commit below)
+
+**Fix.** Since the `consoleHost` work met the circulation desk in a merge, `huddle --catalog`,
+`--checkout`, `--checkin` and `--status` were refused as typos (`unknown option '--catalog'`,
+exit 2). The option guard added on 2026-09-05 keeps a table of the flags huddle dispatches;
+the four verbs landed on 2026-09-12, the merge reconciled the text cleanly, and the table
+never learned them. Agents outside huddle's fleet could not check files out at all. They are
+in the table now, `huddle /?` lists them, and a test reads `Program.cs` and fails if any
+dispatched flag is missing from the table or any table entry is read by nothing.
+
+**Fix.** Nothing huddle did not act on can start the orchestrator any more. The guard judged
+only the first word, so a known flag that no dispatch took fell through to a full startup that
+**registered**: `huddle --UNREGISTER` (the guard folded case, dispatch did not), `huddle /inject
+1234` with its text missing, a bare `/cred-log` or `/force`, `/config` with no path. A last fence
+now sits in front of startup and refuses by name anything except `[/config <path>]`. The
+`--` spelling folds case like `/` already did, so `--UNREGISTER` unregisters, and `/?` is
+honoured anywhere on the line (`huddle /config x.json /?` printed nothing and booted).
+
+**Fix.** The conhost self-relaunch explains itself. The tab it leaves says where huddle went
+and how to keep it there (`huddle /set consoleHost terminal`). A relaunched huddle that fails at
+startup — a refused huddle.json, no claude on PATH — holds its window open with the exit code;
+before, it closed on the error while the tab reported success. Arguments now reach the
+relaunched process intact: `/config "C:\My Repos\"` used to arrive as a different path.
+
+**Fix.** `consoleHost` reads the same everywhere. The relaunch and the switcher's start-one
+branch had their own reader, which missed a differently-cased key, the legacy top-level form
+and a config with comments, so a setting `huddle /settings` showed as `terminal` relaunched into
+conhost anyway. They now use the loader's rules (`HuddleConfig.ReadSettings`). `huddle
+/register` honours the setting too; it always wrote the conhost form.
+
+**Fix.** A second clone no longer takes the Start-menu entry. With `consoleHost` on `terminal`,
+another clone's healthy registration read as "console host changed" and was repointed at every
+launch. The host check now applies only to this clone's own registration.
+
+**Correcting 2026-09-05.3**, which stays as written: that entry says `Huddle Sessions` stays
+bare, but the same range retired that Start-menu entry and sweeps any left behind
+(`fad0bc6`). It also left out two shipped changes: the unknown-option refusal (a breaking
+CLI change — options that were once ignored now exit 2) and the conhost self-relaunch
+(`a25b2e0`).
+
 ## 2026-09-12
 
 ### 2026-09-12.1 - Cross-agent collaboration: agents huddle did not start can share the working tree - (commit below)
@@ -137,6 +222,35 @@ Nothing about id semantics or the state machine changed. Bare ids are still refu
 when ambiguous, and a delivered row still refuses to re-deliver.
 
 ## 2026-09-05
+
+### 2026-09-05.3 — `consoleHost`: huddle's window gets its icon back — (commit below)
+
+Same commit, two machines: one showed huddle's taskbar icon, one showed nothing. The
+difference was the machine's default terminal. Under Windows Terminal huddle's process owns
+no top-level window (`MainWindowHandle` 0; under conhost, a real handle), so there is no
+taskbar button and `ConsoleIcon`'s `WM_SETICON` — already documented as a no-op there — has
+nothing to bite on. The icon was never missing: `src/huddle.ico` and the published exe's
+embedded resource were both intact the whole time.
+
+huddle now picks its own host instead of inheriting the machine's. `consoleHost` defaults to
+`conhost`; set it to `terminal` for the old behaviour. Both places huddle launches huddle
+honour it — the Start-menu shortcut and `PeekLauncher`'s start-one branch, so a cold click
+on the pinned button no longer produces an iconless instance while a shortcut launch
+produces one with an icon.
+
+The shortcut's `IconLocation` stays pinned to `huddle.exe`. Following the new target would
+have shown **conhost's** icon, which is the same bug wearing a different hat.
+
+Flipping the setting re-registers on the next launch (`console host changed`). `CheckHealth`
+now compares the existing shortcut's target, because a `.lnk` that merely exists used to
+read as healthy — the setting would have been accepted, stored, displayed, and done nothing
+until someone ran `--register`, the command this design already notes nobody discovers.
+
+`Huddle Sessions` (`--peek`) stays bare: it signals and returns in milliseconds and owns no
+console worth keeping, so wrapping it would add a window flash for nothing.
+
+This does not reopen the taskbar-flyout ruling (2026-09-04.1) — that button belongs to the
+console host either way. It only stops the host being whatever the machine defaulted to.
 
 ### 2026-09-05.2 — The peek hotkey binds on arrival — (commit below)
 

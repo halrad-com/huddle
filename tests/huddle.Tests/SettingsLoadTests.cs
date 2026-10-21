@@ -81,9 +81,11 @@ public class SettingsLoadTests
     }
 
     [Fact]
-    public void Catalog_has_the_eighteen_spec_keys()
+    public void Catalog_has_the_nineteen_spec_keys()
     {
-        Assert.Equal(18, SettingsCatalog.All.Count);
+        // 19 at this merge: both lines independently bumped 17 to 18 — consoleHost on
+        // one side, scratchpadInjectChars on the other — so the union is 19, not 18.
+        Assert.Equal(19, SettingsCatalog.All.Count);
         Assert.True(SettingsCatalog.TryGet("TASKACKMINUTES", out var d)); // case-insensitive
         Assert.Equal("taskAckMinutes", d.Key);
     }
