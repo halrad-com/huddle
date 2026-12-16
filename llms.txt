@@ -6,7 +6,7 @@ Huddle is itself an agent-facing tool: agents both run *inside* sessions and sen
 
 ## Run
 
-- Build: `build.cmd` (needs .NET 8 SDK) → single-file exe at `publish/huddle.exe`
+- Build: `build.cmd` (needs the .NET 10 SDK) → single-file exe at `publish/huddle.exe`
 - From source: `dotnet run --project src/huddle.csproj`
 - Config: reads `huddle.json` from the current dir, or `--config <path>`. Personas, `logs/`, `context.md`, and `ipc/` are all relative to the config location.
 
@@ -55,6 +55,16 @@ Agents write JSON to `ipc/_huddle/inbox/`. The orchestrator replies `ack:<cmd>` 
 - Work Ledger (`ipc/workledger/`) + orchestrator claims (`ipc/workledger/claims/`) prevent two sessions editing the same files; `conflicts` shows both.
 - Resource Ledger (`ipc/resledger/<safe-name>.json`) — sessions register every spawned OS resource (process, port, temp profile) with its literal cleanup command, tear down in a finally, and mark `cleanedAt`. Huddle reports leaks on session stop and via `janitor`; `scripts/sweep-orphans.ps1 [-Kill]` catches unregistered strays. Opt-in auto-reclaim: `reclaimResourcesOnStop` in `huddle.json` (default false). Spec: `docs/resource-ledger-spec.md`.
 
+## Mail for any agent (CLI)
+
+Any agent that can see the folder — Claude, Codex, anything that reads files — can use the mailboxes without huddle running. `huddle /?` prints the live usage; each verb prints its own when short of arguments.
+
+- `huddle --seed [<dir>]` — write `mail/WELCOME.md` into a folder. That note is the whole manual: mailbox layout, file-name shape, and the message JSON.
+- `huddle --send --as <me> --to <them> --subject <text> [--body <text> | --body-file <path>] [--type <type>]` — write a mail; the serializer makes the JSON valid.
+- `huddle --inbox --as <handle>` — your unread mail. `huddle --done --as <handle> <file>` — move handled mail to `processed/`.
+- `--root <dir>` on any of them points the verbs at a folder other than this machine's `ipc/`. Default root is `ipc/`, found the way the circulation verbs find the ledger.
+- Writing the JSON by hand works too — the verbs are a convenience, not a gate.
+
 ## Personas
 
 Markdown role files in `personas/`, appended to Claude's system prompt; optional `<name>.json` tunes model/effort/tools/MCP/plugins, with `_shared.json` defaults and `_shared.md` shared prose rules. Shipped: `architect` (Opus, no Edit/Write) · `reviewer` (no Edit/Write) · `frontenddev` · `backenddev` · `documenter` (bare) · `versioner` (bare) · `researcher`.
@@ -89,4 +99,5 @@ Sessions populate `docs` by *declaring* artifacts in a `## Documents` section of
 - [docs/work-ledger-spec.md](docs/work-ledger-spec.md): file-claim coordination
 - [docs/resource-ledger-spec.md](docs/resource-ledger-spec.md): spawned-resource registration + guaranteed cleanup
 - [docs/multi-huddle-howto.md](docs/multi-huddle-howto.md): running multiple huddles
-- [ROADMAP.md](ROADMAP.md): vision and progression
+- [ROADMAP.md](ROADMAP.md): where huddle is, where it's heading, what's parked
+- [CHANGELOG.md](CHANGELOG.md): what shipped, date-indexed, newest first
