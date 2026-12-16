@@ -70,6 +70,12 @@ public sealed class ShellDocumentOpener : IDocumentOpener
     }
 }
 
+/// <summary>One scratchpad's kind tag for one declared doc. Scratchpad is the scratchpad file's path.</summary>
+public sealed record ManifestEntry(string FullPath, ManifestTag Tag, string Scratchpad, DateTime ScratchpadWrittenUtc);
+
+/// <summary>One doc that several scratchpads tag differently. Entries are newest scratchpad first.</summary>
+public sealed record ManifestConflict(string FullPath, IReadOnlyList<ManifestEntry> Entries);
+
 /// <summary>
 /// Parses the `## Documents` section of every logs/&lt;session&gt;/scratchpad.md and
 /// returns Output / Plans entries. Reads scratchpad files DIRECTLY
@@ -82,6 +88,8 @@ public sealed class ShellDocumentOpener : IDocumentOpener
 ///   * trailing "— note" optional (em dash or hyphen).
 ///   * #output / #plans level tag optional; if absent, level is inferred from the path
 ///     (under a /plans/ directory -> Plans, else Output). Legacy #docs/#p0/#p1 still recognized.
+///   * #durable / #feature=&lt;slug&gt; / #session kind tag optional (document lifecycle,
+///     spec 2026-12-05 section 4); read by ReadManifestTags, ignored by GetDocuments.
 /// </summary>
 public sealed class ScratchpadDocumentSource : IDocumentSource
 {
@@ -94,6 +102,12 @@ public sealed class ScratchpadDocumentSource : IDocumentSource
     // Level tag: #output / #plans / #churn (the level names) or legacy #docs / #p0 / #p1 / #p2.
     private static readonly Regex TagRx =
         new(@"#(?<tok>output|docs|plans|churn|p[0-2])\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // Kind tag: #durable / #session / #feature=<slug>.
+    private static readonly Regex KindTagRx =
+        new(@"#(durable|session|feature=(?<slug>[A-Za-z0-9._-]+))\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // One readable scratchpad: where it lives, who wrote it, and its lines.
+    private sealed record Scratchpad(string Path, string RepoName, string SessionDisplay, string? RepoRoot, string[] Lines);
 
     public ScratchpadDocumentSource(string dataDir, IReadOnlyDictionary<string, SessionDefinition> repos, Action<string> log)
     {
@@ -105,11 +119,194 @@ public sealed class ScratchpadDocumentSource : IDocumentSource
     public IReadOnlyList<DocumentEntry> GetDocuments(DocLevel maxLevel)
     {
         var results = new List<DocumentEntry>();
-        if (!Directory.Exists(_dataDir)) return results;
-
-        var scratchpads = Directory.GetFiles(_dataDir, "scratchpad.md", SearchOption.AllDirectories);
         var parsed = 0;
-        foreach (var scratchpad in scratchpads)
+        var archivedCount = 0;
+        foreach (var sp in ReadScratchpads())
+        {
+            foreach (var (title, rawPath, declaredNote, level, _) in ParseDocumentsSection(sp.Lines))
+            {
+                if (level > maxLevel) continue;          // e.g. maxLevel==Output drops Plans
+                if (level == DocLevel.Churn) continue;    // scratchpad source never yields Churn
+
+                var resolved = Resolve(sp, rawPath);
+                var note = declaredNote;
+                // A declared doc that was archived follows its file: the entry points at the
+                // archived copy, so the bare list hides it and `docs archived` shows it. The
+                // scratchpad keeps its old path; huddle never edits a session's scratchpad.
+                var archived = sp.RepoRoot == null ? null : ArchivedLocation(sp.RepoRoot, resolved, _log);
+                if (archived != null)
+                {
+                    var rel = Path.GetRelativePath(sp.RepoRoot!, archived).Replace('\\', '/');
+                    note = note == null ? $"(archived → {rel})" : $"(archived → {rel}) {note}";
+                    resolved = archived;
+                    archivedCount++;
+                }
+                // A declared doc that no longer exists has no date: it sorts last, the way a
+                // missing repo doc does. Falling back to the scratchpad's mtime made every dead
+                // entry look freshly written each time its session checkpointed.
+                DateTime? ts;
+                try { ts = File.Exists(resolved) ? File.GetLastWriteTime(resolved) : null; }
+                catch { ts = null; }
+
+                results.Add(new DocumentEntry(title, resolved, sp.SessionDisplay, sp.RepoName, ts, level, note));
+            }
+            parsed++;
+        }
+
+        _log($"docs: parsed {parsed} scratchpad(s), {results.Count} declared entr(y/ies) at <= {maxLevel}, {archivedCount} found in docs/archive/");
+        return results;
+    }
+
+    /// <summary>
+    /// Where a declared doc went when it was archived, or null. Null when the declared file
+    /// still exists, when it is not under <paramref name="repoRoot"/>, or when no archived copy
+    /// is on disk. A doc under docs/ is looked for at <c>docs/archive/*/&lt;path below docs/&gt;</c>
+    /// (the path may hold folders, which covers a feature subfolder moved whole); a root-level
+    /// doc at <c>docs/archive/*/&lt;path&gt;</c>; any doc at <c>docs/archive/sessions/*/&lt;filename&gt;</c>.
+    /// The feature lookup skips the sessions folder. Several candidates: the newest by
+    /// LastWriteTimeUtc wins, and the tie is logged. Found on disk, not through INDEX.md.
+    /// </summary>
+    public static string? ArchivedLocation(string repoRoot, string declaredFullPath, Action<string>? log = null)
+    {
+        string root, full;
+        try
+        {
+            root = Path.GetFullPath(repoRoot);
+            full = Path.GetFullPath(declaredFullPath);
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"docs: archived lookup skipped for {declaredFullPath} ({ex.Message})");
+            return null;
+        }
+        if (File.Exists(full)) return null;
+
+        var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
+        if (rel == "." || rel == ".." || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+            return null;                                       // not under this repo
+        if (rel.StartsWith("docs/archive/", StringComparison.OrdinalIgnoreCase))
+            return null;                                       // already an archive path
+
+        var belowDocs = rel.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) ? rel[5..] : rel;
+        var fileName = Path.GetFileName(rel);
+        var archiveDir = Path.Combine(root, "docs", "archive");
+        if (!Directory.Exists(archiveDir)) return null;
+
+        var candidates = new List<string>();
+        foreach (var folder in SubDirectories(archiveDir, log))
+        {
+            if (Path.GetFileName(folder).Equals("sessions", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var series in SubDirectories(folder, log))
+                {
+                    var session = Path.Combine(series, fileName);
+                    if (File.Exists(session)) candidates.Add(Path.GetFullPath(session));
+                }
+                continue;
+            }
+            var feature = Path.Combine(folder, belowDocs);
+            if (File.Exists(feature)) candidates.Add(Path.GetFullPath(feature));
+        }
+
+        if (candidates.Count == 0) return null;
+        var chosen = candidates.OrderByDescending(File.GetLastWriteTimeUtc).First();
+        if (candidates.Count > 1)
+            log?.Invoke($"docs: {candidates.Count} archived candidates for {rel}: {string.Join(", ", candidates)}; newest wins ({chosen})");
+        return chosen;
+    }
+
+    // The folders directly under dir. A failure is logged and yields none.
+    private static IEnumerable<string> SubDirectories(string dir, Action<string>? log)
+    {
+        try { return Directory.EnumerateDirectories(dir).ToList(); }
+        catch (Exception ex)
+        {
+            log?.Invoke($"docs: could not list {dir} for archived lookup ({ex.Message})");
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// The kind tag (#durable, #feature=slug, #session) each declared doc carries, keyed by
+    /// Path.GetFullPath of the resolved path (case-insensitive), so every way of writing a
+    /// path lands on one key. Within one scratchpad the last declaration wins (a later
+    /// checkpoint restates the doc). When several scratchpads tag one doc differently, the
+    /// newest scratchpad by LastWriteTimeUtc wins in Tags, and every scratchpad's entry is
+    /// reported in Conflicts, newest first.
+    /// </summary>
+    public (IReadOnlyDictionary<string, ManifestTag> Tags, IReadOnlyList<ManifestConflict> Conflicts) ReadManifestTags()
+    {
+        var byPath = new Dictionary<string, List<ManifestEntry>>(StringComparer.OrdinalIgnoreCase);
+        var parsed = 0;
+        foreach (var sp in ReadScratchpads())
+        {
+            DateTime written;
+            try { written = File.GetLastWriteTimeUtc(sp.Path); }
+            catch { continue; }
+
+            var mine = new Dictionary<string, ManifestTag>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (_, rawPath, _, _, kind) in ParseDocumentsSection(sp.Lines))
+            {
+                if (kind == null) continue;
+                string full;
+                try { full = Path.GetFullPath(Resolve(sp, rawPath)); }
+                catch { continue; }
+                mine[full] = kind;
+            }
+
+            foreach (var (full, tag) in mine)
+            {
+                if (!byPath.TryGetValue(full, out var entries)) byPath[full] = entries = [];
+                entries.Add(new ManifestEntry(full, tag, sp.Path, written));
+            }
+            parsed++;
+        }
+
+        var tags = new Dictionary<string, ManifestTag>(StringComparer.OrdinalIgnoreCase);
+        var conflicts = new List<ManifestConflict>();
+        foreach (var (full, entries) in byPath)
+        {
+            var ordered = entries
+                .OrderByDescending(e => e.ScratchpadWrittenUtc)
+                .ThenBy(e => e.Scratchpad, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            tags[full] = ordered[0].Tag;
+            if (ordered.Select(e => e.Tag).Distinct().Count() > 1)
+            {
+                conflicts.Add(new ManifestConflict(full, ordered));
+                _log($"docs: manifest conflict for {full}: {string.Join(", ", ordered.Select(e => $"{Describe(e.Tag)} in {e.Scratchpad}"))}; newest wins ({Describe(ordered[0].Tag)})");
+            }
+        }
+
+        _log($"docs: manifest tags from {parsed} scratchpad(s): {tags.Count} tagged doc(s), {conflicts.Count} conflict(s)");
+        return (tags, conflicts);
+    }
+
+    /// <summary>
+    /// The kind tag in the text after a `## Documents` link, or null when there is none.
+    /// A #feature slug is stored lowercased. The first kind tag on the line wins.
+    /// </summary>
+    public static ManifestTag? ParseKindTag(string remainder)
+    {
+        var m = KindTagRx.Match(remainder);
+        if (!m.Success) return null;
+        var slug = m.Groups["slug"];
+        if (slug.Success) return new ManifestTag(DocKind.Feature, slug.Value.ToLowerInvariant());
+        return m.Groups[1].Value.Equals("durable", StringComparison.OrdinalIgnoreCase)
+            ? new ManifestTag(DocKind.Durable, null)
+            : new ManifestTag(DocKind.Session, null);
+    }
+
+    private static string Describe(ManifestTag tag) =>
+        tag.Kind == DocKind.Feature ? $"#feature={tag.Slug}" : "#" + tag.Kind.ToString().ToLowerInvariant();
+
+    // Every readable logs/<session>/scratchpad.md, with the repo its session belongs to.
+    // An unreadable scratchpad is skipped.
+    private IEnumerable<Scratchpad> ReadScratchpads()
+    {
+        if (!Directory.Exists(_dataDir)) yield break;
+
+        foreach (var scratchpad in Directory.GetFiles(_dataDir, "scratchpad.md", SearchOption.AllDirectories))
         {
             string[] lines;
             try { lines = File.ReadAllLines(scratchpad); }
@@ -119,31 +316,15 @@ public sealed class ScratchpadDocumentSource : IDocumentSource
             var safeName = new DirectoryInfo(Path.GetDirectoryName(scratchpad)!).Name;
             var (repoName, sessionDisplay) = SplitSafeName(safeName);
             var repoRoot = _repos.TryGetValue(repoName, out var def) ? def.Root : null;
-
-            foreach (var (title, rawPath, note, level) in ParseDocumentsSection(lines))
-            {
-                if (level > maxLevel) continue;          // e.g. maxLevel==Output drops Plans
-                if (level == DocLevel.Churn) continue;    // scratchpad source never yields Churn
-
-                var resolved = ResolvePath(rawPath, repoRoot, Path.GetDirectoryName(scratchpad));
-                // A declared doc that no longer exists has no date: it sorts last, the way a
-                // missing repo doc does. Falling back to the scratchpad's mtime made every dead
-                // entry look freshly written each time its session checkpointed.
-                DateTime? ts;
-                try { ts = File.Exists(resolved) ? File.GetLastWriteTime(resolved) : null; }
-                catch { ts = null; }
-
-                results.Add(new DocumentEntry(title, resolved, sessionDisplay, repoName, ts, level, note));
-            }
-            parsed++;
+            yield return new Scratchpad(scratchpad, repoName, sessionDisplay, repoRoot, lines);
         }
-
-        _log($"docs: parsed {parsed} scratchpad(s), {results.Count} declared entr(y/ies) at <= {maxLevel}");
-        return results;
     }
 
-    /// <summary>Yields (title, path, note, level) for each bullet in the `## Documents` section.</summary>
-    private static IEnumerable<(string title, string path, string? note, DocLevel level)> ParseDocumentsSection(string[] lines)
+    private static string Resolve(Scratchpad sp, string rawPath) =>
+        ResolvePath(rawPath, sp.RepoRoot, Path.GetDirectoryName(sp.Path));
+
+    /// <summary>Yields (title, path, note, level, kind) for each bullet in the `## Documents` section.</summary>
+    private static IEnumerable<(string title, string path, string? note, DocLevel level, ManifestTag? kind)> ParseDocumentsSection(string[] lines)
     {
         var inSection = false;
         foreach (var line in lines)
@@ -178,9 +359,9 @@ public sealed class ScratchpadDocumentSource : IDocumentSource
             else
                 level = InferLevel(path);
 
-            // Note: remainder with tags stripped, leading em dash / hyphen / space removed.
-            var note = TagRx.Replace(remainder, "").Trim().TrimStart('—', '-', ' ').Trim();
-            yield return (title, path, string.IsNullOrWhiteSpace(note) ? null : note, level);
+            // Note: remainder with level and kind tags stripped, leading em dash / hyphen / space removed.
+            var note = KindTagRx.Replace(TagRx.Replace(remainder, ""), "").Trim().TrimStart('—', '-', ' ').Trim();
+            yield return (title, path, string.IsNullOrWhiteSpace(note) ? null : note, level, ParseKindTag(remainder));
         }
     }
 
@@ -386,10 +567,10 @@ public sealed class FilesystemDocSource : IDocumentSource
             // subdir skips only that item, never the whole repo (see SafeEnumerateMarkdown).
             var files = new List<string>();
             if (includeTopLevel)
-                files.AddRange(SafeEnumerateMarkdown(wt.Root, recurse: false));
+                files.AddRange(SafeEnumerateMarkdown(wt.Root, recurse: false, _log));
             var docsDir = Path.Combine(wt.Root, "docs");
             if (Directory.Exists(docsDir))
-                files.AddRange(SafeEnumerateMarkdown(docsDir, recurse: true));
+                files.AddRange(SafeEnumerateMarkdown(docsDir, recurse: true, _log));
 
             foreach (var file in files)
             {
@@ -413,8 +594,9 @@ public sealed class FilesystemDocSource : IDocumentSource
     // and the call sites dropped an ENTIRE repo's docs for that run, so a doc on disk could
     // vanish from one `docs` invocation and reappear on the next. Walk manually, per-directory,
     // so a transient failure skips only the offending directory; reparse points (junctions /
-    // symlinks) are skipped to avoid cycles.
-    private List<string> SafeEnumerateMarkdown(string root, bool recurse)
+    // symlinks) are skipped to avoid cycles. Shared with DocInventory, which walks the same set.
+    // A subdirectory for which skipDir (given its full path) returns true is never entered.
+    public static List<string> SafeEnumerateMarkdown(string root, bool recurse, Action<string> log, Func<string, bool>? skipDir = null)
     {
         var results = new List<string>();
         var stack = new Stack<string>();
@@ -422,16 +604,17 @@ public sealed class FilesystemDocSource : IDocumentSource
         while (stack.Count > 0)
         {
             var dir = stack.Pop();
-            var files = RetryDir(() => Directory.GetFiles(dir, "*.md", SearchOption.TopDirectoryOnly), dir);
+            var files = RetryDir(() => Directory.GetFiles(dir, "*.md", SearchOption.TopDirectoryOnly), dir, log);
             if (files != null) results.AddRange(files);
             if (!recurse) continue;
 
-            var subs = RetryDir(() => Directory.GetDirectories(dir), dir);
+            var subs = RetryDir(() => Directory.GetDirectories(dir), dir, log);
             if (subs == null) continue;
             foreach (var sub in subs)
             {
                 try { if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue; }
                 catch { continue; }   // vanished mid-walk — skip
+                if (skipDir != null && skipDir(sub)) continue;
                 stack.Push(sub);
             }
         }
@@ -441,7 +624,7 @@ public sealed class FilesystemDocSource : IDocumentSource
     // Run a directory query, briefly retrying a transient failure, then giving up on THIS
     // directory only (returns null) instead of letting the exception abort the whole scan.
     // A give-up is LOGGED (not silent) so a skipped directory is visible in huddle.log.
-    private string[]? RetryDir(Func<string[]> query, string dir)
+    private static string[]? RetryDir(Func<string[]> query, string dir, Action<string> log)
     {
         Exception? last = null;
         for (var attempt = 0; attempt < 3; attempt++)
@@ -449,7 +632,7 @@ public sealed class FilesystemDocSource : IDocumentSource
             try { return query(); }
             catch (Exception ex) { last = ex; if (attempt < 2) System.Threading.Thread.Sleep(15); }
         }
-        _log($"docs: skipped unreadable directory after retries — {dir} ({last?.Message})");
+        log($"docs: skipped unreadable directory after retries — {dir} ({last?.Message})");
         return null;
     }
 
@@ -488,7 +671,8 @@ public sealed class FilesystemDocSource : IDocumentSource
         return p.Contains("/plans/", StringComparison.OrdinalIgnoreCase) ? DocLevel.Plans : DocLevel.Output;
     }
 
-    private static string TitleOf(string file)
+    // First H1 within 20 lines, else the file name. Shared with DocInventory.
+    public static string TitleOf(string file)
     {
         try
         {

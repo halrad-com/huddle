@@ -81,11 +81,13 @@ public class SettingsLoadTests
     }
 
     [Fact]
-    public void Catalog_has_the_nineteen_spec_keys()
+    public void Catalog_has_the_twenty_one_spec_keys()
     {
         // 19 at this merge: both lines independently bumped 17 to 18 — consoleHost on
         // one side, scratchpadInjectChars on the other — so the union is 19, not 18.
-        Assert.Equal(19, SettingsCatalog.All.Count);
+        // 20: claimIdentityWarning (2026-12-05).
+        // 21: docArchiveDays (document lifecycle, 2026-12-06).
+        Assert.Equal(21, SettingsCatalog.All.Count);
         Assert.True(SettingsCatalog.TryGet("TASKACKMINUTES", out var d)); // case-insensitive
         Assert.Equal("taskAckMinutes", d.Key);
     }

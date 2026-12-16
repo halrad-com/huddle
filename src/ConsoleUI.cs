@@ -64,6 +64,10 @@ public class ConsoleUI
     /// <summary>Replaces the OS file-handler opener (tests).</summary>
     public IDocumentOpener DocumentOpener { set => _docOpener = value; }
     private List<DocumentEntry> _lastDocs = new();
+    // Parallel to _lastDocs after an expanded `docs sort @repo <group>`: _lastSortSets[i] is
+    // the set that holds _lastDocs[i] (`docs archive <n>` reads it). Emptied by every other
+    // listing that replaces _lastDocs, so it never describes a listing no longer on screen.
+    private List<DocSet> _lastSortSets = new();
     // Active after a `find` run: translates shared display numbers to backing lists.
     // Null whenever the last listing came from plain docs/history (legacy numbering).
     private FindMap? _findMap;
@@ -653,7 +657,7 @@ public class ConsoleUI
         var pid = instance.Process.Id;
         // Explicit operator action — deliver even if that console is in the
         // foreground (force bypasses the operator-busy hold used for auto-nudges).
-        if (PromptInjector.Inject(pid, text, Log, force: true))
+        if (PromptInjector.Inject(pid, text, Log, Ipc?.HookAlivePath(instance.SafePathName), force: true))
             Log($"say → {instance.InstanceId} (PID {pid}): {text}");
         else
             Log($"say → {instance.InstanceId}: injection failed (see log above)");
@@ -830,40 +834,45 @@ public class ConsoleUI
                 : $"replay {resolved}: {r.Failed} FAILED — {r.Passed}/{r.Total} passed");
     }
 
+    // The `docs ?` key: each row's token, its color, and what it does. One table feeds both
+    // the printed key and DocsKeyLines, so a test reads exactly what the operator sees.
+    private const string DocsKeyHeader = "docs filters:";
+    private static readonly (string Token, ConsoleColor Color, string Text)[] DocsKey =
+    [
+        ("docs",       ConsoleColor.White,    "Output — human deliverables (specs, designs, reports, READMEs)"),
+        ("docs plans", ConsoleColor.Cyan,     "+ Plans — planning docs (plans, roadmaps, ideas)"),
+        ("docs churn", ConsoleColor.Gray,     "+ Churn — git working-tree changes (source included), on demand"),
+        ("docs sort",  ConsoleColor.White,    "durable / feature / session / unsorted per repo, and archive candidates — read-only ('docs sort @app', 'docs sort @app candidates')"),
+        ("docs archived", ConsoleColor.White, "docs under docs/archive/, which every other listing hides ('docs archived @app')"),
+        ("docs archive", ConsoleColor.White,  "git mv a set to docs/archive/ and commit it locally, only after you answer y — 'docs archive <slug> [@app]' (a feature), 'docs archive <n>' (the set of doc n from the last 'docs sort' listing; how session docs go), 'docs archive candidates @app' (each candidate, one commit per set)"),
+        ("docs current", ConsoleColor.White,  "regenerate docs/CURRENT.md and commit it alone when its list is out of date ('docs current @app')"),
+        ("docs @repo", ConsoleColor.White,    "restrict to one repo — aliases resolve (e.g. 'docs @app', 'docs @myapp')"),
+        ("docs <kw>",  ConsoleColor.White,    "every word, any order, in title / path / note / repo — best match first; \"quote\" a phrase"),
+        ("docs -1w",   ConsoleColor.White,    "time window — -Nh / -Nd / -Nw (combinable: 'docs plans -1d')"),
+        ("Enter",      ConsoleColor.DarkGray, "next page of the last listing (or 'docs more')"),
+        ("open <n>",   ConsoleColor.DarkGray, "open the nth entry from the last listing"),
+        ("open <kw>",  ConsoleColor.DarkGray, "search like 'docs <kw>' and open the match when there is only one"),
+    ];
+    private const int DocsKeyTokenWidth = 14;
+
+    /// <summary>The `docs ?` key as plain lines, exactly as <see cref="PrintDocsKey"/> prints them.</summary>
+    public static IReadOnlyList<string> DocsKeyLines() =>
+        [DocsKeyHeader, .. DocsKey.Select(k => "  " + k.Token.PadRight(DocsKeyTokenWidth) + k.Text)];
+
     // `docs ?` — print the filter key.
     private void PrintDocsKey()
     {
         try
         {
             Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("docs filters:");
-            Console.ForegroundColor = ConsoleColor.White;
-            Console.Write("  docs        ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("Output — human deliverables (specs, designs, reports, READMEs)");
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.Write("  docs plans  ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("+ Plans — planning docs (plans, roadmaps, ideas)");
-            Console.ForegroundColor = ConsoleColor.Gray;
-            Console.Write("  docs churn  ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("+ Churn — git working-tree changes (source included), on demand");
-            Console.ForegroundColor = ConsoleColor.White;
-            Console.Write("  docs @repo  ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("restrict to one repo — aliases resolve (e.g. 'docs @app', 'docs @myapp')");
-            Console.ForegroundColor = ConsoleColor.White;
-            Console.Write("  docs <kw>   ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("every word, any order, in title / path / note / repo — best match first; \"quote\" a phrase");
-            Console.ForegroundColor = ConsoleColor.White;
-            Console.Write("  docs -1w    ");
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("time window — -Nh / -Nd / -Nw (combinable: 'docs plans -1d')");
-            Console.WriteLine("  Enter       next page of the last listing (or 'docs more')");
-            Console.WriteLine("  open <n>    open the nth entry from the last listing");
-            Console.WriteLine("  open <kw>   search like 'docs <kw>' and open the match when there is only one");
+            Console.WriteLine(DocsKeyHeader);
+            foreach (var (token, color, text) in DocsKey)
+            {
+                Console.ForegroundColor = color;
+                Console.Write("  " + token.PadRight(DocsKeyTokenWidth));
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine(text);
+            }
         }
         finally { Console.ResetColor(); }
     }
@@ -896,10 +905,37 @@ public class ConsoleUI
             PrintDocsPage();
             return;
         }
+
+        // `docs sort [@repo] [group]` — the read-only lifecycle view. Only an expanded group
+        // replaces the listing, so the summary forms leave any earlier numbering in place.
+        var first = a.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
+        if (first.Length > 0 && first[0].Equals("sort", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleDocsSort(first.Length > 1 ? first[1] : "");
+            return;
+        }
+        // `docs archived [@repo]` — the one listing that shows docs/archive/**.
+        if (first.Length > 0 && first[0].Equals("archived", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleDocsArchived(first.Length > 1 ? first[1] : "");
+            return;
+        }
+        // `docs archive …` and `docs current @repo` — the two write verbs (spec section 6).
+        if (first.Length > 0 && first[0].Equals("archive", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleDocsArchive(first.Length > 1 ? first[1] : "");
+            return;
+        }
+        if (first.Length > 0 && first[0].Equals("current", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleDocsCurrent(first.Length > 1 ? first[1] : "");
+            return;
+        }
         _findMap = null;
 
         var q = SelectDocs(a);
         _lastDocs = q.Docs;
+        _lastSortSets = new();
 
         if (_lastDocs.Count == 0)
         {
@@ -923,6 +959,494 @@ public class ConsoleUI
         if (q.Window != null) summary += $" in the last {q.Window}";
         Log($"{summary}. Use 'open <n>' to open one.");
     }
+
+    // `docs archived [@repo]` — every doc under a docs/archive/ folder (all repos, or one),
+    // newest first, numbered into _lastDocs so `open <n>` works. Read-only.
+    private void HandleDocsArchived(string rest)
+    {
+        string? repo = null;
+        foreach (var t in rest.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (t.StartsWith('@') && t.Length > 1 && repo == null)
+            {
+                repo = _manager.ResolveRepoName(t[1..].ToLowerInvariant());
+                continue;
+            }
+            Log($"docs archived: '{t}' is not a repo. Usage: docs archived [@repo]");
+            return;
+        }
+
+        _findMap = null;
+        _lastDocs = DocSource.GetDocuments(DocLevel.Plans)
+            .Where(e => DocClassifier.IsArchivedPath(e.Path))
+            .Where(e => repo == null || string.Equals(e.Repo, repo, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        _lastSortSets = new();
+        var where = repo != null ? $" in repo '{repo}'" : "";
+
+        if (_lastDocs.Count == 0)
+        {
+            Log($"No archived documents{where}.");
+            return;
+        }
+        _docsPageOffset = 0;
+        PrintDocsPage();
+        Log($"{_lastDocs.Count} archived document(s){where}. Use 'open <n>' to open one.");
+    }
+
+    private const string DocsSortUsage =
+        "Usage: docs sort [@repo] [durable|features|session|unsorted|candidates]";
+
+    // `docs sort [@repo] [group]` (spec 2026-12-05, section 5). Read-only: it inventories,
+    // sorts and prints, and writes nothing (no claim reaping, no git writes).
+    //   no @repo        one summary line per registered repo
+    //   @repo           that repo's block: three rows per group, conflicts, candidate footer
+    //   @repo <group>   every doc of one group, numbered into _lastDocs so `open <n>` works,
+    //                   with _lastSortSets[i] the set that holds _lastDocs[i]
+    private void HandleDocsSort(string rest)
+    {
+        string? repo = null, group = null;
+        foreach (var t in rest.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (t.StartsWith('@') && t.Length > 1)
+            {
+                repo = _manager.ResolveRepoName(t[1..].ToLowerInvariant());
+                continue;
+            }
+            if (group == null && DocSortView.ParseGroup(t) is { } g)
+            {
+                group = g;
+                continue;
+            }
+            Log($"docs sort: '{t}' is not a repo or group. {DocsSortUsage}");
+            return;
+        }
+
+        SessionDefinition? def = null;
+        if (repo != null && !_manager.Repos.TryGetValue(repo, out def))
+        {
+            Log($"docs sort: no registered repo '{repo}'. Registered: {string.Join(", ", _manager.Repos.Keys.Order(StringComparer.OrdinalIgnoreCase))}");
+            return;
+        }
+        if (group != null && def == null)
+        {
+            Log($"docs sort {group} needs a repo — 'docs sort @<repo> {group}'.");
+            return;
+        }
+
+        var archiveDays = _manager.Config.Settings.Int("docArchiveDays");
+        var (tags, conflicts) = new ScratchpadDocumentSource(_manager.DataDir, _manager.Repos, Log).ReadManifestTags();
+        var claims = ReadActiveClaims();
+        var live = LiveRoster();
+        var now = DateTime.UtcNow;
+
+        if (def == null)
+        {
+            Console.WriteLine();
+            foreach (var (name, d) in _manager.Repos.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase))
+                Console.WriteLine(DocSortView.SummaryLine(SortRepo(name, d.Root, tags, claims, live, now, archiveDays).Sort));
+            PrintDim("'docs sort @<repo>' for one repo's groups. Nothing has been moved.");
+            Console.WriteLine();
+            return;
+        }
+
+        var (sort, files) = SortRepo(repo!, def.Root, tags, claims, live, now, archiveDays);
+        if (group == null)
+        {
+            var paths = new HashSet<string>(files.Select(f => f.FullPath), StringComparer.OrdinalIgnoreCase);
+            var mine = conflicts.Where(c => paths.Contains(c.FullPath)).ToList();
+            var outOfDate = CurrentDoc.IsOutOfDate(ReadCurrentDoc(def.Root), sort);
+            Log($"docs: sort {repo} — {CurrentDoc.RelPath} {(outOfDate ? "out of date" : "up to date")}");
+            var block = DocSortView.RepoBlock(sort, mine, archiveDays, now, outOfDate);
+            Console.WriteLine();
+            for (var i = 0; i < block.Count; i++)
+            {
+                if (i == block.Count - 1) PrintDim(block[i]);
+                else Console.WriteLine(block[i]);
+            }
+            Console.WriteLine();
+            return;
+        }
+
+        // An expanded group is a listing: it replaces the numbering `open <n>` reads.
+        _findMap = null;
+        _lastDocs = new List<DocumentEntry>();
+        _lastSortSets = new List<DocSet>();
+        var sets = DocSortView.Expand(sort, group, now);
+        Console.WriteLine();
+        PrintDim(DocSortView.SummaryLine(sort));
+        foreach (var (header, set) in sets)
+        {
+            if (header != null) Console.WriteLine(header);
+            foreach (var d in set.Docs)
+            {
+                _lastDocs.Add(new DocumentEntry(d.Title, d.FullPath,
+                    d.Branch == null ? $"({d.Repo})" : $"({d.Repo}@{d.Branch})", d.Repo,
+                    d.LastCommitUtc?.ToLocalTime(), DocLevel.Output, d.RelPath));
+                _lastSortSets.Add(set);
+                try
+                {
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.Write($"  {_lastDocs.Count,3}. ");
+                    Console.ForegroundColor = ConsoleColor.White;
+                    Console.Write(Hyperlink(d.FullPath, d.Title));
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.WriteLine($"  {DocSortView.DocDetail(d, now)}");
+                }
+                finally { Console.ResetColor(); }
+            }
+        }
+        _docsPageOffset = _lastDocs.Count;   // everything is on screen: `docs more` says so
+        Console.WriteLine();
+        Log(_lastDocs.Count == 0
+            ? $"docs sort @{repo} {group}: none."
+            : $"{_lastDocs.Count} doc(s) in {sets.Count} set(s) — {group} in {repo}. Use 'open <n>' to open one. Nothing has been moved.");
+    }
+
+    // The text of <root>/docs/CURRENT.md, or null when it is absent or unreadable (both read
+    // as out of date). Read only: `docs sort` never writes it.
+    private static string? ReadCurrentDoc(string root)
+    {
+        var path = Path.Combine(root, CurrentDoc.RelPath.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(path)) return null;
+        try { return File.ReadAllText(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"docs: could not read {path}: {ex.Message}");
+            return null;
+        }
+    }
+
+    private const string DocsArchiveUsage =
+        "Usage: docs archive <slug> [@repo] | docs archive <n> | docs archive candidates @repo";
+
+    // `docs archive <slug> [@repo] | <n> | candidates @repo` (spec 2026-12-05, section 6).
+    // Nothing moves unless the operator answers y/yes at the prompt; every commit is local and
+    // limited by pathspec (DocArchiver.Execute). A <slug> names a feature set; session docs are
+    // archived by number from a `docs sort` listing, or through `candidates`. Every set is
+    // re-sorted and re-planned now, so a set that changed since the listing is judged as it is.
+    private void HandleDocsArchive(string rest)
+    {
+        string? repo = null, target = null;
+        foreach (var t in rest.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (t.StartsWith('@') && t.Length > 1 && repo == null)
+            {
+                repo = _manager.ResolveRepoName(t[1..].ToLowerInvariant());
+                continue;
+            }
+            if (target == null)
+            {
+                target = t;
+                continue;
+            }
+            Log($"docs archive: unexpected '{t}'. {DocsArchiveUsage}");
+            return;
+        }
+        if (target == null) { Log(DocsArchiveUsage); return; }
+
+        SessionDefinition? def = null;
+        if (repo != null && !_manager.Repos.TryGetValue(repo, out def))
+        {
+            Log($"docs archive: no registered repo '{repo}'. Registered: {string.Join(", ", _manager.Repos.Keys.Order(StringComparer.OrdinalIgnoreCase))}");
+            return;
+        }
+
+        var archiveDays = _manager.Config.Settings.Int("docArchiveDays");
+        var now = DateTime.UtcNow;
+
+        if (target.Equals("candidates", StringComparison.OrdinalIgnoreCase) || target.Equals("candidate", StringComparison.OrdinalIgnoreCase))
+        {
+            if (def == null) { Log("docs archive candidates needs a repo — 'docs archive candidates @<repo>'."); return; }
+            ArchiveCandidates(repo!, def.Root, DocsSorter(now, archiveDays), archiveDays, now);
+            return;
+        }
+
+        if (int.TryParse(target, out var n))
+        {
+            if (_lastSortSets.Count == 0 || _lastSortSets.Count != _lastDocs.Count)
+            {
+                Log("run 'docs sort @<repo> <group>' first");
+                return;
+            }
+            if (n < 1 || n > _lastSortSets.Count)
+            {
+                Log($"Usage: docs archive <n>  (1..{_lastSortSets.Count})");
+                return;
+            }
+            var listed = _lastSortSets[n - 1];
+            var setRepo = _lastDocs[n - 1].Repo;
+            // An @repo that names another repo than the listed item's is a mistake, not an override.
+            if (repo != null && !repo.Equals(setRepo, StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"item {n} is in {setRepo}, not {repo} — Nothing moved.");
+                return;
+            }
+            if (!_manager.Repos.TryGetValue(setRepo, out var setDef))
+            {
+                Log($"docs archive: '{setRepo}' is no longer a registered repo. Nothing moved.");
+                return;
+            }
+            var (sort, files) = DocsSorter(now, archiveDays)(setRepo, setDef.Root);
+            // Durable and unsorted docs are wrapped in one-doc sets the sort never holds; Plan
+            // refuses those by kind, so the listed set goes through as it is.
+            var set = listed.Kind is DocKind.Feature or DocKind.Session ? FindSet(sort, listed) : listed;
+            if (set == null)
+            {
+                Log($"docs archive: {DocSortView.SetLabel(listed)} is no longer a {listed.Kind.ToString().ToLowerInvariant()} set in {setRepo} — run 'docs sort @{setRepo} <group>' again. Nothing moved.");
+                return;
+            }
+            ArchiveOne(setRepo, setDef.Root, set, files, archiveDays, now);
+            return;
+        }
+
+        // A slug: the feature set of that name, in the one repo given or across every repo.
+        var sorter = DocsSorter(now, archiveDays);
+        List<(string Name, SessionDefinition Def)> repos = def != null
+            ? [(repo!, def)]
+            : _manager.Repos.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase).Select(r => (r.Key, r.Value)).ToList();
+        var found = new List<(string Repo, string Root, DocSet Set, List<DocFile> Files)>();
+        foreach (var (name, d) in repos)
+        {
+            var (sort, files) = sorter(name, d.Root);
+            if (sort.Features.FirstOrDefault(s => s.Key.Equals(target, StringComparison.OrdinalIgnoreCase)) is { } set)
+                found.Add((name, d.Root, set, files));
+        }
+        if (found.Count == 0)
+        {
+            Log($"no feature or session set named '{target}' — see 'docs sort @{repo ?? "<repo>"} features' (session docs: 'docs archive <n>' from a 'docs sort' listing)");
+            return;
+        }
+        if (found.Count > 1)
+        {
+            Log($"{target} exists in {string.Join(", ", found.Select(f => f.Repo))} — add @repo");
+            return;
+        }
+        ArchiveOne(found[0].Repo, found[0].Root, found[0].Set, found[0].Files, archiveDays, now);
+    }
+
+    // The set in a fresh sort that matches a listed one: same kind and key, and for a session
+    // doc (a series is several sets sharing a key) the same doc.
+    private static DocSet? FindSet(RepoSort sort, DocSet listed)
+    {
+        var pool = listed.Kind == DocKind.Feature ? sort.Features : sort.Sessions;
+        return pool.FirstOrDefault(s => s.Key.Equals(listed.Key, StringComparison.OrdinalIgnoreCase)
+            && (listed.Kind == DocKind.Feature
+                || s.Docs[0].RelPath.Equals(listed.Docs[0].RelPath, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    // One set: show the plan, ask where its decisions went, ask to confirm, then archive it.
+    private void ArchiveOne(string repo, string root, DocSet set, IReadOnlyList<DocFile> files, int archiveDays, DateTime now)
+    {
+        var plan = DocArchiver.Plan(repo, root, set, log: Log);
+        Console.WriteLine();
+        foreach (var line in DocSortView.ArchivePrompt(plan, now))
+            Console.WriteLine(line);
+        if (plan.Refusal != null) { Log("Nothing moved."); return; }
+
+        if (AskDecisionsAndConfirm() is not { } decisions) { Log("Nothing moved."); return; }
+
+        var current = CurrentWithout(repo, files, set.Docs.Select(d => d.RelPath), archiveDays, now);
+        var result = DocArchiver.Execute(plan, decisions, current, DateOnly.FromDateTime(DateTime.Now), Log);
+        ReportArchive(DocSortView.SetLabel(set), result);
+    }
+
+    // `docs archive candidates @repo`: every candidate behind one prompt, one commit per set.
+    // Refused sets are listed and skipped; a set that fails is skipped and the batch goes on.
+    private void ArchiveCandidates(string repo, string root,
+        Func<string, string, (RepoSort Sort, List<DocFile> Files)> sorter, int archiveDays, DateTime now)
+    {
+        var (sort, files) = sorter(repo, root);
+        var candidates = DocSort.Candidates(sort);
+        if (candidates.Count == 0) { Log($"No archive candidates in {repo}. Nothing moved."); return; }
+
+        // One link scan for the whole batch: a large repo takes a while even so, so say so first.
+        Log($"planning {candidates.Count} sets in {repo}…");
+        var plans = DocArchiver.PlanBatch(repo, root, candidates, log: Log);
+        Console.WriteLine();
+        foreach (var line in DocSortView.BatchPrompt(plans))
+            Console.WriteLine(line);
+        var ok = plans.Where(p => p.Refusal == null).ToList();
+        if (ok.Count == 0) { Log("Nothing moved."); return; }
+
+        if (AskDecisionsAndConfirm() is not { } decisions) { Log("Nothing moved."); return; }
+
+        // CURRENT.md never lists a doc that has moved: each commit's copy leaves out this set
+        // and every set already archived earlier in the batch.
+        var archived = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var (committed, failed) = (0, 0);
+        foreach (var plan in ok)
+        {
+            var mine = plan.Set.Docs.Select(d => d.RelPath).ToList();
+            var current = CurrentWithout(repo, files, archived.Concat(mine), archiveDays, now);
+            var result = DocArchiver.Execute(plan, decisions, current, DateOnly.FromDateTime(DateTime.Now), Log);
+            ReportArchive(DocSortView.SetLabel(plan.Set), result);
+            if (result.Committed) { archived.UnionWith(mine); committed++; continue; }
+            failed++;
+            // A rollback that left files half moved changes the shared worktree under every
+            // later set (and under other sessions): stop rather than build on it.
+            if (result.RollbackIncomplete)
+            {
+                Log($"stopped: rollback incomplete — {result.Error}");
+                break;
+            }
+        }
+        Log($"docs archive candidates @{repo}: {committed} archived, {failed} skipped, {plans.Count - ok.Count} refused.");
+    }
+
+    // The decisions-in answer ("" when the operator pressed Enter), or null when the operator
+    // did not confirm with y/yes or input ended. Both answers are logged.
+    private string? AskDecisionsAndConfirm()
+    {
+        var decisions = ReadAnswer();
+        Log($"docs archive: decisions in — {(decisions == null ? "(end of input)" : decisions.Length == 0 ? DocArchiver.NotRecorded : decisions)}");
+        if (decisions == null) return null;
+
+        Console.Write(DocSortView.ConfirmQuestion + " ");
+        var answer = ReadAnswer();
+        Log($"docs archive: {DocSortView.ConfirmQuestion} answered '{answer ?? "(end of input)"}'");
+        return answer != null && (answer.Equals("y", StringComparison.OrdinalIgnoreCase) || answer.Equals("yes", StringComparison.OrdinalIgnoreCase))
+            ? decisions
+            : null;
+    }
+
+    // Every prompt of the docs write verbs reads here, so tests drive them with Console.SetIn.
+    // Null means input ended, which counts as "no".
+    private static string? ReadAnswer() => Console.ReadLine()?.Trim();
+
+    private static void ReportArchive(string label, ArchiveResult result)
+    {
+        Log(result.Committed ? $"archived {label} → {result.Sha ?? "(sha unknown)"}" : $"skipped {label}: {result.Error}");
+        if (!result.Committed && result.Moved.Count > 0)
+            Log($"docs archive: {label} — still moved after the rollback: {string.Join(", ", result.Moved.Select(m => $"{m.FromRel} -> {m.ToRel}"))}");
+    }
+
+    // docs/CURRENT.md as it will read once the excluded docs have moved.
+    private static string CurrentWithout(string repo, IReadOnlyList<DocFile> files, IEnumerable<string> excludedRel,
+        int archiveDays, DateTime now)
+    {
+        var excluded = new HashSet<string>(excludedRel, StringComparer.OrdinalIgnoreCase);
+        return CurrentDoc.Render(DocSort.Build(repo, files.Where(f => !excluded.Contains(f.RelPath)).ToList(), now, archiveDays));
+    }
+
+    // `docs current @repo`: regenerate docs/CURRENT.md and commit it alone when the paths it
+    // lists are out of date. The operator typing the verb is the authorization; no push.
+    private void HandleDocsCurrent(string rest)
+    {
+        string? repo = null;
+        foreach (var t in rest.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (t.StartsWith('@') && t.Length > 1 && repo == null)
+            {
+                repo = _manager.ResolveRepoName(t[1..].ToLowerInvariant());
+                continue;
+            }
+            Log($"docs current: '{t}' is not a repo. Usage: docs current @repo");
+            return;
+        }
+        if (repo == null) { Log("Usage: docs current @repo"); return; }
+        if (!_manager.Repos.TryGetValue(repo, out var def))
+        {
+            Log($"docs current: no registered repo '{repo}'. Registered: {string.Join(", ", _manager.Repos.Keys.Order(StringComparer.OrdinalIgnoreCase))}");
+            return;
+        }
+
+        var archiveDays = _manager.Config.Settings.Int("docArchiveDays");
+        var (sort, _) = DocsSorter(DateTime.UtcNow, archiveDays)(repo, def.Root);
+        if (!CurrentDoc.IsOutOfDate(ReadCurrentDoc(def.Root), sort))
+        {
+            Log("CURRENT.md is up to date.");
+            return;
+        }
+        var result = DocArchiver.WriteCurrent(def.Root, CurrentDoc.Render(sort), Log);
+        Log(result.Committed
+            ? $"docs current @{repo}: committed {CurrentDoc.RelPath} → {result.Sha ?? "(sha unknown)"}"
+            : $"docs current @{repo}: nothing committed — {result.Error}");
+    }
+
+    // The `docs sort` pipeline with its shared inputs (manifest tags, claims, live roster) read
+    // once, for verbs that sort one repo or several.
+    private Func<string, string, (RepoSort Sort, List<DocFile> Files)> DocsSorter(DateTime now, int archiveDays)
+    {
+        var (tags, _) = new ScratchpadDocumentSource(_manager.DataDir, _manager.Repos, Log).ReadManifestTags();
+        var claims = ReadActiveClaims();
+        var live = LiveRoster();
+        return (repo, root) => SortRepo(repo, root, tags, claims, live, now, archiveDays);
+    }
+
+    // One repo's inventory and sort, with the candidate count logged (the inventory logs its
+    // own classification counts).
+    private (RepoSort Sort, List<DocFile> Files) SortRepo(string repo, string root,
+        IReadOnlyDictionary<string, ManifestTag> tags, List<WorkLedgerClaim> claims,
+        IReadOnlyList<WorkLedgerClaims.LiveInstance> live, DateTime nowUtc, int archiveDays)
+    {
+        var claimed = ClaimedDocPaths(repo, root, claims, live, r => _manager.ResolveRepoName(r.ToLowerInvariant()));
+        var files = DocInventory.Scan(repo, root, tags, claimed, Log);
+        var sort = DocSort.Build(repo, files, nowUtc, archiveDays);
+        Log($"docs: sort {repo} — {DocSort.Candidates(sort).Count} archive candidates (docArchiveDays={archiveDays}, {claimed.Count} claimed path(s))");
+        return (sort, files);
+    }
+
+    /// <summary>
+    /// The doc paths live sessions hold in <paramref name="repo"/>: the union of the Files of
+    /// every claim that is not an orphan (<see cref="WorkLedgerClaims.IsOrphan"/>) and whose
+    /// Repo resolves to <paramref name="repo"/> or is empty (a repo-less claim counts
+    /// against every repo). Paths come back relative to
+    /// <paramref name="registeredRoot"/> with forward slashes, compared case-insensitively.
+    /// A claim's relative Files are kept as written, since a worktree session's paths are
+    /// relative to its own checkout and so match the inventory's paths. When the claim's
+    /// recorded Root lies under the registered root but is not it (a subdirectory checkout,
+    /// or a linked worktree under .superpowers/worktrees), the path rebased onto the
+    /// registered root is added as well. Matching both only ever holds a set back, which is
+    /// the safe direction. Reads only.
+    /// </summary>
+    public static IReadOnlySet<string> ClaimedDocPaths(string repo, string registeredRoot,
+        IEnumerable<WorkLedgerClaim> claims, IReadOnlyList<WorkLedgerClaims.LiveInstance> live,
+        Func<string, string> resolveRepo)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var claim in claims)
+        {
+            // A claim recorded with no repo (HUDDLE_REPO unset) counts against every repo, as
+            // the ledger's collision check treats it: a claimed doc never becomes a candidate.
+            if (!string.IsNullOrWhiteSpace(claim.Repo) &&
+                !string.Equals(resolveRepo(claim.Repo), repo, StringComparison.OrdinalIgnoreCase)) continue;
+            if (WorkLedgerClaims.IsOrphan(claim, live)) continue;
+            foreach (var file in claim.Files)
+            {
+                if (!Path.IsPathRooted(file)) set.Add(Slashes(file));
+                if (Rebased(registeredRoot, claim.Root, file) is { } rel) set.Add(rel);
+            }
+        }
+        return set;
+    }
+
+    // The claimed file relative to the registered root, or null when it is not under it.
+    private static string? Rebased(string registeredRoot, string claimRoot, string file)
+    {
+        try
+        {
+            var full = Path.IsPathRooted(file) ? file
+                : !string.IsNullOrEmpty(claimRoot) ? Path.Combine(claimRoot, file) : null;
+            if (full == null) return null;
+            var rel = Path.GetRelativePath(registeredRoot, Path.GetFullPath(full));
+            return rel.StartsWith("..") || Path.IsPathRooted(rel) ? null : Slashes(rel);
+        }
+        catch { return null; }   // malformed path: the as-written form still counts
+    }
+
+    private static string Slashes(string path)
+    {
+        var p = path.Replace('\\', '/');
+        return p.StartsWith("./") ? p[2..] : p;
+    }
+
+    // The live roster as the claim arbiter sees it, built the way Orchestrator.LiveRoster is.
+    private List<WorkLedgerClaims.LiveInstance> LiveRoster() =>
+        _manager.Instances.Values
+            .Where(i => i.IsAlive)
+            .Select(i => new WorkLedgerClaims.LiveInstance(i.InstanceId, i.SessionId, i.StartedAt))
+            .ToList();
 
     /// <summary>What a <c>docs</c> argument selected, and the filters that selected it.</summary>
     private sealed record DocsSelection(
@@ -972,7 +1496,9 @@ public class ConsoleUI
         var keyword = string.Join(' ', keywordParts).Trim();
         var filtersActive = keyword.Length > 0 || cutoff.HasValue || repoFilter != null;
 
-        IEnumerable<DocumentEntry> docs = DocSource.GetDocuments(level);
+        // docs/archive/** is hidden from every listing but `docs archived`, filters included.
+        IEnumerable<DocumentEntry> docs = DocSource.GetDocuments(level)
+            .Where(e => !DocClassifier.IsArchivedPath(e.Path));
         var hidden = new List<DocumentEntry>();                     // curated-out cross-repo docs (for the footer)
         if (!filtersActive)
         {
@@ -1048,10 +1574,11 @@ public class ConsoleUI
         }
 
         _lastDocs = new List<DocumentEntry>();
+        _lastSortSets = new();
         _lastHistory = new List<SessionSummary>();
         _findMap = new FindMap();
 
-        PrintFindDocGroup("Docs", r.Docs);
+        PrintFindDocGroup("Docs", r.Docs, labelArchived: true);
         PrintFindSessions(r.Sessions);
         PrintFindDocGroup("Notes", r.Notes);
         PrintFindMail(r.Mail);
@@ -1077,8 +1604,10 @@ public class ConsoleUI
         finally { Console.ResetColor(); }
     }
 
-    // Docs and Notes groups share row shape: DocumentEntry into _lastDocs.
-    private void PrintFindDocGroup(string header, IReadOnlyList<DocumentEntry> entries)
+    // Docs and Notes groups share row shape: DocumentEntry into _lastDocs. find keeps
+    // docs/archive/** hits (content search reaches everything) and, in the Docs group,
+    // ends their rows with "  (archived)".
+    private void PrintFindDocGroup(string header, IReadOnlyList<DocumentEntry> entries, bool labelArchived = false)
     {
         if (entries.Count == 0) return;
         Console.WriteLine();
@@ -1099,6 +1628,7 @@ public class ConsoleUI
                 if (!string.IsNullOrEmpty(e.SourceSession)) Console.Write($"  {e.SourceSession}");
                 if (e.Note != null && e.Note != "auto") Console.Write($"  {e.Note}");
                 if (e.Timestamp.HasValue) Console.Write($"  {e.Timestamp:yyyy-MM-dd HH:mm}");
+                if (labelArchived && DocClassifier.IsArchivedPath(e.Path)) Console.Write("  (archived)");
                 Console.WriteLine();
             }
             finally { Console.ResetColor(); }
@@ -1326,6 +1856,7 @@ public class ConsoleUI
         _findMap = null;
         var q = SelectDocs(words);
         _lastDocs = q.Docs;
+        _lastSortSets = new();
         _docsPageOffset = 0;
 
         if (q.Docs.Count == 0)
@@ -1746,7 +2277,7 @@ public class ConsoleUI
         foreach (var i in _manager.Instances.Values.Where(i => i.IsAlive && Match(i.Project)))
             agents.Add(new ProjectAgent(i.InstanceId, i.ActivePersona, i.DeclaredPurpose, "live", i.StartedAt));
 
-        foreach (var r in _manager.Recoverable.Where(r => Match(r.Project)))
+        foreach (var r in RosterCopy().Where(r => Match(r.Project)))
             agents.Add(new ProjectAgent(r.InstanceId, r.Persona, r.DeclaredPurpose, "recoverable", r.DiedAt));
 
         // Past: the state archive (recover/dismiss outcomes) — one JSON object per line.
@@ -1807,6 +2338,7 @@ public class ConsoleUI
         // Typed artifacts + declared children load into _lastDocs so `open <n>` works.
         _findMap = null;
         _lastDocs = new List<DocumentEntry>();
+        _lastSortSets = new();
         if (!p.MapOnly)
         {
             var projectDoc = Path.Combine(p.Dir, "project.md");
@@ -1840,7 +2372,7 @@ public class ConsoleUI
                      string.Equals(c.Project, p.Slug, StringComparison.OrdinalIgnoreCase)))
             Log($"  claim: {c.SessionId} holds {c.Files.Count} file(s) ({c.BatchId})");
 
-        foreach (var r in _manager.Recoverable.Where(r =>
+        foreach (var r in RosterCopy().Where(r =>
                      string.Equals(r.Project, p.Slug, StringComparison.OrdinalIgnoreCase)))
             Log($"  recoverable: {r.InstanceId} — 'recover' to relaunch");
     }
@@ -1928,10 +2460,15 @@ public class ConsoleUI
         {
             var snapshot = RecoverSnapshot();
             if (snapshot.Count == 0) { Log("recover: nothing recoverable."); return; }
+            // One session per identity, the newest (2026-12-05: `recover all` relaunched five
+            // copies of one identity). An identity that is already live is refused in RecoverOne.
+            var picked = SessionState.NewestPerIdentity(snapshot);
+            if (picked.Count < snapshot.Count)
+                Log($"recover: {snapshot.Count - picked.Count} older entr(y/ies) skipped — one session per identity.");
             var launched = 0;
-            foreach (var e in snapshot)
+            foreach (var e in picked)
                 if (RecoverOne(e)) launched++;
-            Log($"recover: relaunched {launched}/{snapshot.Count}.");
+            Log($"recover: relaunched {launched}/{picked.Count}.");
             _recoverMap = null;
             return;
         }
@@ -1950,11 +2487,18 @@ public class ConsoleUI
     // The listed order (the map) — built by PrintRecoverList; `recover all` uses the
     // roster directly when no listing was printed this session.
     private List<SessionStateEntry> RecoverSnapshot() =>
-        _recoverMap != null ? new(_recoverMap) : new(_manager.Recoverable);
+        _recoverMap != null ? new(_recoverMap) : RosterCopy();
+
+    // A locked copy of the roster. SessionState.Save prunes it from whatever thread raised the
+    // state change, so the UI never enumerates the live list.
+    private List<SessionStateEntry> RosterCopy()
+    {
+        lock (_manager.Recoverable) return new(_manager.Recoverable);
+    }
 
     private SessionStateEntry? MapEntry(int n)
     {
-        var map = _recoverMap ?? _manager.Recoverable;
+        var map = _recoverMap ?? RosterCopy();
         if (n < 1 || n > map.Count)
         {
             Log(map.Count == 0
@@ -1967,7 +2511,7 @@ public class ConsoleUI
 
     private void PrintRecoverList()
     {
-        var roster = _manager.Recoverable;
+        var roster = RosterCopy();
         if (roster.Count == 0) { Log("recover: nothing recoverable."); return; }
 
         var store = CreateTranscriptStore();
@@ -2024,43 +2568,41 @@ public class ConsoleUI
         }
     }
 
+    // Adopts the relaunched session AS entry.InstanceId (SessionManager.RecoverRosterEntry),
+    // and refuses an identity that is already live; both log their own reason.
     private bool RecoverOne(SessionStateEntry entry)
     {
-        if (entry.SessionId == null)
+        // Off the roster BEFORE the launch: adoption saves state, and that save would find the
+        // identity live and archive this entry as `superseded` before it could be `recovered`.
+        var roster = _manager.Recoverable;
+        int index;
+        lock (roster)
         {
-            Log($"recover: '{entry.InstanceId}' has no session id — nothing to resume. 'recover dismiss' to archive it.");
+            index = roster.IndexOf(entry);
+            if (index >= 0) roster.RemoveAt(index);
+        }
+        if (!_manager.RecoverRosterEntry(entry))
+        {
+            if (index >= 0)
+                lock (roster) roster.Insert(Math.Min(index, roster.Count), entry);
             return false;
         }
-        var repoName = _manager.ResolveRepoName(entry.RepoName);
-        if (!_manager.Repos.TryGetValue(repoName, out var def))
-        {
-            Log($"recover: repo '{entry.RepoName}' is not registered — cannot pick a working directory.");
-            return false;
-        }
-        if (!_manager.ResumeTranscript(entry.SessionId, def.Root))
-            return false; // ResumeTranscript logs why (incl. the still-live guard)
 
         ArchiveRosterEntry(entry, "recovered");
-        Log($"recover: relaunched '{entry.InstanceId}' — {entry.SessionId} in {def.Root}");
+        Log($"recover: relaunched '{entry.InstanceId}' — {entry.SessionId}");
         return true;
     }
 
     // Remove from the roster, append to logs/state-archive.jsonl, persist state.
     private void ArchiveRosterEntry(SessionStateEntry entry, string outcome)
     {
-        _manager.Recoverable.Remove(entry);
+        lock (_manager.Recoverable) _manager.Recoverable.Remove(entry);
         try
         {
             if (StateFile != null)
             {
-                var archive = Path.Combine(Path.GetDirectoryName(StateFile) ?? ".", "state-archive.jsonl");
-                var record = System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    archivedAt = DateTime.Now,
-                    outcome,
-                    entry
-                });
-                File.AppendAllText(archive, record + Environment.NewLine);
+                if (!SessionState.AppendArchive(StateFile, [entry], outcome))
+                    throw new IOException("state-archive.jsonl could not be written");
                 SessionState.Save(StateFile, _manager.Instances, _manager.Recoverable);
             }
         }
@@ -2239,6 +2781,7 @@ public class ConsoleUI
                 _lastDocs = detail.Files.Select(f => new DocumentEntry(
                     Title: Path.GetFileName(f), Path: f, SourceSession: s.Id[..Math.Min(8, s.Id.Length)],
                     Repo: s.Repo, Timestamp: null, Level: DocLevel.Output, Note: "history")).ToList();
+                _lastSortSets = new();
                 _docsPageOffset = _lastDocs.Count; // listing fully shown here; 'docs more' N/A
                 var shown = Math.Min(detail.Files.Count, 20);
                 for (var i = 0; i < shown; i++)
@@ -2952,6 +3495,43 @@ public class ConsoleUI
 
         if (leaks.Count == 0 && !staleShown)
             Console.WriteLine("janitor: no leaked resources, no stale mail.");
+
+        // Section 3: archive candidates per repo (warn only; nothing is moved).
+        ReportArchiveCandidates();
+    }
+
+    // One `docs sort` line per repo that has archive candidates; repos with none print
+    // nothing. Reuses the `docs sort` pipeline (SortRepo). A repo that fails is logged and
+    // skipped, so one bad repo never hides the others.
+    private void ReportArchiveCandidates()
+    {
+        var archiveDays = _manager.Config.Settings.Int("docArchiveDays");
+        IReadOnlyDictionary<string, ManifestTag> tags;
+        List<WorkLedgerClaim> claims;
+        try
+        {
+            tags = new ScratchpadDocumentSource(_manager.DataDir, _manager.Repos, Log).ReadManifestTags().Tags;
+            claims = ReadActiveClaims();
+        }
+        catch (Exception ex)
+        {
+            Log($"docs: janitor failed — {ex.Message}");
+            return;
+        }
+        var live = LiveRoster();
+        var now = DateTime.UtcNow;
+        foreach (var (name, def) in _manager.Repos.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var count = DocSort.Candidates(SortRepo(name, def.Root, tags, claims, live, now, archiveDays).Sort).Count;
+                if (count > 0) Console.WriteLine(DocSortView.JanitorLine(name, count));
+            }
+            catch (Exception ex)
+            {
+                Log($"docs: janitor {name} failed — {ex.Message}");
+            }
+        }
     }
 
     // Stale-mail section for janitor. Anything still in an ipc/<recipient>/inbox/ is

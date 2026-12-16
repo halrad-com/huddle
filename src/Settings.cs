@@ -36,6 +36,9 @@ public static class SettingsCatalog
         // that produced this setting. See ConsoleHost for the measurement.
         new SettingDef("consoleHost",             SettingKind.Text, 0, 0,     SettingApplies.Startup, "conhost", "console host for huddle's own window; conhost | terminal"),
         new SettingDef("commitAudit",             SettingKind.Bool, 0, 0,     SettingApplies.Live,    "true",   "report commits touching files nobody claimed"),
+        // A detector (2026-12-05 ghost sessions): warns, never blocks. Read by `huddle --claim`
+        // from huddle.json at claim time, so Live.
+        new SettingDef("claimIdentityWarning",    SettingKind.Bool, 0, 0,     SettingApplies.Live,    "true",   "warn when a claim's identity is live under another session id"),
         // Bounds the PUSH only: the scratchpad file is untouched and `find` searches all
         // of it. Read at every spawn, so Live. 0 restores the whole-file injection.
         new SettingDef("scratchpadInjectChars",   SettingKind.Int,  0, 1048576, SettingApplies.Live,  "8192",   "scratchpad tail injected at spawn, section-aligned; 0 = whole file"),
@@ -48,6 +51,8 @@ public static class SettingsCatalog
         // hold four chords, and a display default that is a chord the operator can actually
         // press beats one that is a sentence, so the list lives in the help text beside it.
         new SettingDef("peekHotkey",              SettingKind.Text, 0, 0,     SettingApplies.Live,    "Win+Alt+H", "peek switcher chord; unset tries Win+Alt+H, Ctrl+Alt+0, Win+Ctrl+Alt+H in order"),
+        // Document lifecycle (spec 2026-12-05): read by `docs sort` on every call, so Live.
+        new SettingDef("docArchiveDays",          SettingKind.Int,  0, 3650,  SettingApplies.Live,    "30",     "days without a commit before a feature set is an archive candidate; 0 = never suggest"),
     };
 
     private static readonly Dictionary<string, SettingDef> ByKey =

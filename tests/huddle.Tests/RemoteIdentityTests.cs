@@ -5,7 +5,7 @@ public class RemoteIdentityTests
 {
     [Theory]
     [InlineData("https://contoso@dev.azure.com/contoso/LIB/_git/LIB", "dev.azure.com/contoso/LIB")]
-    [InlineData("https://dev.azure.com/contoso/ReferenceCode/_git/Other", "dev.azure.com/contoso/ReferenceCode/Other")]
+    [InlineData("https://dev.azure.com/contoso/LegacyRepo/_git/Other", "dev.azure.com/contoso/LegacyRepo/Other")]
     [InlineData("https://github.com/halrad-com/otherapp.git", "github.com/halrad-com/otherapp")]
     [InlineData("git@github.com:halrad-com/huddle.git", "github.com/halrad-com/huddle")]
     [InlineData("ssh://git@github.com/halrad-com/huddle.git", "github.com/halrad-com/huddle")]

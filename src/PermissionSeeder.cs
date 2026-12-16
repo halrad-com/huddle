@@ -19,9 +19,32 @@ public static class PermissionSeeder
 {
     public static readonly string[] SeedEntries =
     {
-        "Bash(*)", "Read(*)", "Edit(*)", "Write(*)",
-        "Glob(*)", "Grep(*)", "WebFetch(*)", "Skill(*)"
+        "Bash(*)", "Read", "Edit", "Write",
+        "Glob", "Grep", "WebFetch(*)", "Skill(*)"
     };
+
+    /// <summary>
+    /// Legacy allow-rule forms this seeder used to write, mapped to the form that
+    /// replaces them. Claude Code changed how a bare-wildcard argument reads: for
+    /// Edit/Write, "Edit(*)" now means "the working directories only" where it once
+    /// meant every path, and for Read/Glob/Grep "Read(*)" adds nothing to the
+    /// default at all. Both forms print a warning at every session start, and the
+    /// Edit/Write case silently narrows an agent editing a sibling repo. The bare
+    /// tool name is the form that still grants every path.
+    ///
+    /// Migration is in-place, not append: adding "Edit" beside "Edit(*)" would leave
+    /// the warning printing forever. Only the exact wildcard string is migrated — a
+    /// narrower hand-written rule such as Read(//c/Program Files/**) is left alone.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> LegacyWildcards =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Read(*)"] = "Read",
+            ["Edit(*)"] = "Edit",
+            ["Write(*)"] = "Write",
+            ["Glob(*)"] = "Glob",
+            ["Grep(*)"] = "Grep",
+        };
 
     // JsonNode.ToJsonString requires an explicit resolver on custom options (unlike
     // JsonSerializer.Serialize, which attaches the reflection resolver lazily).
@@ -32,9 +55,10 @@ public static class PermissionSeeder
     };
 
     /// <summary>
-    /// Pure merge: append missing seed entries to permissions.allow, creating the
-    /// permissions/allow structure when absent. Throws on unparseable input — the
-    /// caller decides what "leave it alone" looks like.
+    /// Pure merge: rewrite any superseded wildcard rule in place, then append missing
+    /// seed entries to permissions.allow, creating the permissions/allow structure
+    /// when absent. Throws on unparseable input — the caller decides what "leave it
+    /// alone" looks like.
     /// </summary>
     public static (string Json, bool Changed) Merge(string existingJson)
     {
@@ -52,12 +76,38 @@ public static class PermissionSeeder
             permissions["allow"] = allow;
         }
 
+        var changed = false;
+
+        // 1. Supersede the legacy wildcard forms in place, so the operator's ordering
+        //    and any hand-added neighbours survive.
+        for (var i = 0; i < allow.Count; i++)
+        {
+            if (!TryReadString(allow[i], out var entry)) continue;
+            if (!LegacyWildcards.TryGetValue(entry, out var replacement)) continue;
+            allow[i] = replacement;
+            changed = true;
+        }
+
+        // 2. A rewrite can collide with a bare name the file already carried. Drop the
+        //    later copy — only ever one of OUR replacement names, never an operator
+        //    duplicate of something else.
+        var replacements = LegacyWildcards.Values.ToHashSet(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < allow.Count; i++)
+        {
+            if (!TryReadString(allow[i], out var entry)) continue;
+            if (!replacements.Contains(entry)) continue;
+            if (seen.Add(entry)) continue;
+            allow.RemoveAt(i--);
+            changed = true;
+        }
+
+        // 3. Append whatever the file still lacks.
         var present = allow.OfType<JsonValue>()
             .Select(v => v.TryGetValue<string>(out var s) ? s : null)
             .Where(s => s != null)
             .ToHashSet(StringComparer.Ordinal);
 
-        var changed = false;
         foreach (var seed in SeedEntries)
         {
             if (present.Contains(seed)) continue;
@@ -66,6 +116,18 @@ public static class PermissionSeeder
         }
 
         return (root.ToJsonString(WriteOptions), changed);
+    }
+
+    /// <summary>A non-string element (object, number, null) is not an allow rule we touch.</summary>
+    private static bool TryReadString(JsonNode? node, out string value)
+    {
+        if (node is JsonValue v && v.TryGetValue<string>(out var s))
+        {
+            value = s;
+            return true;
+        }
+        value = string.Empty;
+        return false;
     }
 
     /// <summary>

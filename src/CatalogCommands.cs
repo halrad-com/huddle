@@ -322,13 +322,15 @@ public static class CatalogCommands
                 // on each entry must be netlib' too. Not cosmetic: the content hash is read relative
                 // to Root, so a wrong root silently yields no hash and points every reader at the
                 // wrong checkout. Falls back to where we are when the name is unknown or unreadable.
-                o.Repo = repo!;
+                // The registered name, never the alias: the catalog is keyed by repo name, so two
+                // spellings would be two books for one file (I019).
+                o.Repo = LedgerCommands.CanonicalRepo(claimsDir, repo!);
                 o.Root = LedgerCommands.RootForRepoName(claimsDir, repo!) ?? cwd;
             }
             else if (!string.IsNullOrWhiteSpace(envRepo))
             {
                 // A session huddle spawned: it knows its repo and its checkout, and runs from there.
-                o.Repo = envRepo!;
+                o.Repo = LedgerCommands.CanonicalRepo(claimsDir, envRepo!);
                 var envRoot = env("HUDDLE_REPO_ROOT");
                 o.Root = !string.IsNullOrWhiteSpace(envRoot) ? envRoot!
                        : LedgerCommands.RootForRepoName(claimsDir, envRepo!) ?? cwd;
@@ -410,7 +412,7 @@ public static class CatalogCommands
     /// The first walk serves an agent inside the huddle tree. The second serves an agent in any
     /// other repo, which still runs the one huddle.exe that lives beside the ledger.
     /// </summary>
-    private static (string LedgerDir, string RepoRoot)? FindLedgerRoot(Func<string, string?> env, string cwd, string exeDir)
+    internal static (string LedgerDir, string RepoRoot)? FindLedgerRoot(Func<string, string?> env, string cwd, string exeDir)
     {
         var claims = env("HUDDLE_CLAIMS");
         if (!string.IsNullOrWhiteSpace(claims))

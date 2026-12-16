@@ -68,8 +68,10 @@ settings system is broken.
 | `shellRegistration` | bool | | `true` | startup | keep the Start-menu entry registered and healed |
 | `consoleHost` | text | `conhost` \| `terminal` | `conhost` | startup | console host for huddle's own window |
 | `commitAudit` | bool | | `true` | live | report commits touching files nobody claimed |
+| `claimIdentityWarning` | bool | | `true` | live | warn when a claim's identity is live under another session id (warns only, never blocks) |
 | `scratchpadInjectChars` | int | 0..1048576 | `8192` | live | scratchpad tail injected at spawn, section-aligned; `0` = whole file |
 | `peekHotkey` | text | | `Win+Alt+H` * | live | peek switcher chord; unset tries `Win+Alt+H`, `Ctrl+Alt+F12`, `Ctrl+Alt+F9`, `Ctrl+Alt+0` in order |
+| `docArchiveDays` | int | 0..3650 | `30` | live | days without a commit before a feature set is an archive candidate in `docs sort`; `0` = never suggest |
 
 `backoffSeconds` is text holding a comma-separated list because there are three kinds and an
 int array is not one of them. Adding a fourth kind for a single setting costs more than

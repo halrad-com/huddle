@@ -93,7 +93,8 @@ class Program
             // Exit code is meaningful: 0 delivered, HELD_EXIT (3) declined
             // because the operator is at the console, 1 failure. The parent
             // maps these back in PromptInjector.Inject.
-            return PromptInjector.InjectInProcess(injectPid, injectText, m => Console.Error.WriteLine(m), force);
+            return PromptInjector.InjectInProcess(
+                injectPid, injectText, m => Console.Error.WriteLine(m), PromptInjector.HeartbeatArg(args), force);
         }
 
         // Credential-logger mode. Each spawned session's git is configured to run
@@ -150,6 +151,20 @@ class Program
 
         if (args.Length >= 1 && args[0] == "--status")
             return CatalogCommands.RunStatus(args[1..], Environment.GetEnvironmentVariable, Console.WriteLine);
+
+        // Mail for any agent (see MailCommands): --seed writes the WELCOME.md that is the whole
+        // manual; the rest are helpers over the same files. No running huddle needed.
+        if (args.Length >= 1 && args[0] == "--seed")
+            return MailCommands.RunSeed(args[1..], Environment.GetEnvironmentVariable, Console.WriteLine);
+
+        if (args.Length >= 1 && args[0] == "--send")
+            return MailCommands.RunSend(args[1..], Environment.GetEnvironmentVariable, Console.WriteLine);
+
+        if (args.Length >= 1 && args[0] == "--inbox")
+            return MailCommands.RunInbox(args[1..], Environment.GetEnvironmentVariable, Console.WriteLine);
+
+        if (args.Length >= 1 && args[0] == "--done")
+            return MailCommands.RunDone(args[1..], Environment.GetEnvironmentVariable, Console.WriteLine);
 
         // PreToolUse guard (see LedgerCommands.RunClaimCheck). Claude Code hands the tool
         // call as JSON on stdin; exit 2 blocks the tool and stderr goes back to the model.
@@ -465,11 +480,21 @@ class Program
                 // what stops the swap-back: same producer as the re-drive below, and the
                 // only one, so losing the sender means failing PendingWakeTests rather
                 // than editing a lambda nothing asserts on.
-                if (MailWake.ShouldWakeSession(TranscriptOf(inst), MailWake.IdleAfter))
-                    PromptInjector.Inject(
-                        pid, PendingWake.LineFor(ipcManager.PendingPath(inst.SafePathName)), ConsoleUI.Log);
+                if (MailWake.ShouldWakeSession(TranscriptOf(inst), MailWake.IdleAfter)
+                    && PromptInjector.Inject(
+                        pid, PendingWake.LineFor(ipcManager.PendingPath(inst.SafePathName)), ConsoleUI.Log,
+                        ipcManager.HookAlivePath(inst.SafePathName)))
+                    ipcManager.NoteWake(inst.SafePathName);   // the retry tick's stall guard counts this wake
                 return true;
             };
+
+            // When each session started, so the stall detector can read a silent hook
+            // heartbeat as proof of a missing hook rather than guessing at one. Only the
+            // host has the roster; IpcManager asks.
+            ipcManager.SessionStartedUtc = safePathName =>
+                manager.Instances.Values
+                    .FirstOrDefault(i => i.SafePathName == safePathName && i.IsAlive)
+                    ?.StartedAt?.ToUniversalTime();
 
             // Re-drive of the same nudge for mail whose wake was held (operator was at
             // the console) or whose recipient went idle after delivery. The delivered
@@ -486,7 +511,8 @@ class Program
                 // the queue is non-empty — but pending.txt holds the lines that were built
                 // with one, so the newest of them says who and what.
                 return PromptInjector.Inject(
-                    pid, PendingWake.LineFor(ipcManager.PendingPath(safePathName)), ConsoleUI.Log);
+                    pid, PendingWake.LineFor(ipcManager.PendingPath(safePathName)), ConsoleUI.Log,
+                    ipcManager.HookAlivePath(safePathName));
             };
 
             // Spec §5.4, corrected: a task mail opens a tracked row because the mail
@@ -551,7 +577,12 @@ class Program
         manager.SessionStateChanged += (instance, newStatus) =>
         {
             if (newStatus == SessionStatus.Crashed)
+            {
                 ConsoleUI.LogCrash($"*** CRASH *** {instance.InstanceId} exited with code {instance.LastExitCode}");
+                // A mid-run crash belongs on the recover roster (2026-12-05: closed windows
+                // were missing from it, so `recover all` brought back stale sessions instead).
+                manager.HoldCrashed(instance);
+            }
 
             contextWriter?.Update(manager.Instances);
             // Never persist a roster recovery has not finished filling: that write would

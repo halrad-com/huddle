@@ -62,7 +62,7 @@ public static class SessionState
     };
 
     public static void Save(string stateFile, IReadOnlyDictionary<string, SessionInstance> instances,
-        IReadOnlyList<SessionStateEntry>? recoverable = null)
+        List<SessionStateEntry>? recoverable = null)
     {
         var entries = new List<SessionStateEntry>();
         foreach (var i in instances.Values.Where(i => i.IsAlive && i.Process != null))
@@ -92,15 +92,84 @@ public static class SessionState
         }
 
         // I010: carry the recoverable roster through every rewrite — a save must never
-        // silently drop dead sessions. A roster entry whose conversation is now owned
-        // by a live session is dropped (the live entry wins).
+        // silently drop dead sessions.
+        //
+        // 2026-12-05: but the roster must DRAIN. It used to drop an entry only when the same
+        // session id was live, so every fresh start of an identity left the older entries
+        // behind: 10 in October, 20 by December, and `recover all` relaunched every one of
+        // them (five copies of myapp:architect). Every state change comes through here,
+        // so this is where the roster is pruned to one entry per identity, none for an
+        // identity that is live. The in-memory list is pruned, not just the file, because
+        // that list is what `recover` reads. Pruned entries are ARCHIVED as `superseded`,
+        // never deleted; if the archive write fails they stay on the roster for the next save.
         if (recoverable != null)
-            entries.AddRange(recoverable.Where(r =>
-                r.SessionId == null ||
-                !entries.Any(e => e.SessionId != null && e.SessionId == r.SessionId)));
+        {
+            lock (recoverable)
+            {
+                var superseded = PruneRoster(recoverable, entries.Select(e => (e.InstanceId, e.SessionId)).ToList());
+                if (superseded.Count > 0 && !AppendArchive(stateFile, superseded, "superseded"))
+                    recoverable.AddRange(superseded);
+                entries.AddRange(recoverable);
+            }
+        }
 
         var json = JsonSerializer.Serialize(entries, JsonOptions);
         File.WriteAllText(stateFile, json);
+    }
+
+    /// <summary>
+    /// Prune the recoverable roster in place, returning what was removed. An entry goes when
+    /// its identity is live (a newer session already holds it) or its conversation is live
+    /// under any identity; of what is left, only the newest entry per identity stays.
+    /// Identity is the exact instance id, so `app:architect-2` is not `app:architect`.
+    /// </summary>
+    public static List<SessionStateEntry> PruneRoster(
+        List<SessionStateEntry> roster, IReadOnlyCollection<(string InstanceId, string? SessionId)> live)
+    {
+        var notLive = roster.Where(r => !live.Any(l =>
+            l.InstanceId.Equals(r.InstanceId, StringComparison.OrdinalIgnoreCase) ||
+            (r.SessionId != null && l.SessionId == r.SessionId)));
+        var keep = new HashSet<SessionStateEntry>(NewestPerIdentity(notLive), ReferenceEqualityComparer.Instance);
+
+        var removed = roster.Where(r => !keep.Contains(r)).ToList();
+        roster.RemoveAll(r => !keep.Contains(r));
+        return removed;
+    }
+
+    /// <summary>
+    /// The newest entry (latest StartedAt; the later one on a tie) of each identity, in the
+    /// order the entries were given. `recover all` relaunches this, never the whole list.
+    /// </summary>
+    public static List<SessionStateEntry> NewestPerIdentity(IEnumerable<SessionStateEntry> entries)
+    {
+        var list = entries.ToList();
+        var newest = new Dictionary<string, SessionStateEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in list)
+            if (!newest.TryGetValue(e.InstanceId, out var cur) || e.StartedAt >= cur.StartedAt)
+                newest[e.InstanceId] = e;
+        return list.Where(e => ReferenceEquals(newest[e.InstanceId], e)).ToList();
+    }
+
+    /// <summary>
+    /// Append roster entries to state-archive.jsonl beside the state file, one
+    /// <c>{archivedAt, outcome, entry}</c> record each. False when the write failed, so the
+    /// caller can keep the entries rather than lose them.
+    /// </summary>
+    public static bool AppendArchive(string stateFile, IEnumerable<SessionStateEntry> entries, string outcome)
+    {
+        try
+        {
+            var archive = Path.Combine(Path.GetDirectoryName(stateFile) ?? ".", "state-archive.jsonl");
+            var lines = entries.Select(entry => JsonSerializer.Serialize(new
+            {
+                archivedAt = DateTime.Now,
+                outcome,
+                entry
+            }) + Environment.NewLine);
+            File.AppendAllText(archive, string.Concat(lines));
+            return true;
+        }
+        catch { return false; }
     }
 
     /// <summary>

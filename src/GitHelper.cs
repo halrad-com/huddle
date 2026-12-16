@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace Huddle;
 
@@ -174,35 +175,75 @@ public static class GitHelper
         return b.Length == 0 || b == "HEAD" ? null : b;
     }
 
-    /// <summary>Public surface for read-only git queries by stats/remote-identity code.</summary>
-    public static (bool ok, string stdout, string stderr) RunRaw(string repoRoot, string args) => Run(repoRoot, args);
+    /// <summary>
+    /// Public surface for read-only git queries by stats/remote-identity code. Waits until git
+    /// exits, however long that takes.
+    /// </summary>
+    public static (bool ok, string stdout, string stderr) RunRaw(string repoRoot, string args) => Run(repoRoot, args, null);
 
-    private static (bool ok, string stdout, string stderr) Run(string repoRoot, string args)
+    /// <summary>
+    /// As <see cref="RunRaw(string, string)"/>, with a caller-chosen wait (a whole-repo log can
+    /// exceed 5 s). Past <paramref name="timeoutMs"/> the process tree is killed and the result
+    /// is <c>(false, "", "timed out after &lt;N&gt; ms")</c>.
+    /// </summary>
+    public static (bool ok, string stdout, string stderr) RunRaw(string repoRoot, string args, int timeoutMs) => Run(repoRoot, args, timeoutMs);
+
+    // Both pipes are drained at once: reading stdout to its end before stderr deadlocks when git
+    // (or a hook it runs) fills the stderr pipe first. Only a caller that names a timeout gets
+    // one; every other caller waits for git to exit, as it always did in practice. A process
+    // that cannot start returns the reason as stderr.
+    private static (bool ok, string stdout, string stderr) Run(string repoRoot, string args, int? timeoutMs = null)
     {
+        Process? p;
         try
         {
+            // git writes paths and log text as UTF-8; the default decoder on Windows is the
+            // OEM codepage, which mangles any non-ASCII name ("naïve notes.md").
             var psi = new ProcessStartInfo("git", args)
             {
                 WorkingDirectory = repoRoot,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = new UTF8Encoding(false),
+                StandardErrorEncoding = new UTF8Encoding(false),
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            using var p = Process.Start(psi);
-            if (p == null) return (false, "", "");
-            var stdout = p.StandardOutput.ReadToEnd();
-            var stderr = p.StandardError.ReadToEnd();
-            if (!p.WaitForExit(5000))
-            {
-                try { p.Kill(entireProcessTree: true); } catch { }
-                return (false, "", "");
-            }
-            return (p.ExitCode == 0, stdout, stderr);
+            p = Process.Start(psi);
         }
-        catch
+        catch (Exception ex)
         {
-            return (false, "", "");
+            return (false, "", ex.Message);
+        }
+        if (p == null) return (false, "", "git did not start");
+
+        using (p)
+        {
+            try
+            {
+                var stdoutTask = p.StandardOutput.ReadToEndAsync();
+                var stderrTask = p.StandardError.ReadToEndAsync();
+                if (timeoutMs is { } ms)
+                {
+                    var clock = Stopwatch.StartNew();
+                    if (!p.WaitForExit(ms)
+                        || !Task.WaitAll([stdoutTask, stderrTask], Math.Max(0, ms - (int)clock.ElapsedMilliseconds)))
+                    {
+                        try { p.Kill(entireProcessTree: true); } catch { }
+                        return (false, "", $"timed out after {ms} ms");
+                    }
+                }
+                else
+                {
+                    p.WaitForExit();
+                    Task.WaitAll(stdoutTask, stderrTask);
+                }
+                return (p.ExitCode == 0, stdoutTask.Result, stderrTask.Result);
+            }
+            catch (Exception ex)
+            {
+                return (false, "", ex.Message);
+            }
         }
     }
 }

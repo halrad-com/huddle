@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -113,6 +114,149 @@ public static class MailWake
     }
 }
 
+/// <summary>The observable state of a pending.txt: its size and last write. A wake that
+/// leaves this unchanged was not drained.</summary>
+public readonly record struct PendingStamp(long Length, DateTime WrittenUtc)
+{
+    public static PendingStamp? Of(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? new PendingStamp(fi.Length, fi.LastWriteTimeUtc) : null;
+        }
+        catch { return null; }
+    }
+}
+
+/// <summary>
+/// The mail hook touches <c>ipc/&lt;session&gt;/hook.alive</c> every time it fires, so its
+/// mtime is proof the hook RAN — the one fact the stall detector used to guess at.
+///
+/// <para>2026-12-06: the detector told the console that otherapp:architect's "mail hook is not
+/// running" on the strength of one unchanged queue stamp. That session had the hook, and its
+/// queue drained minutes later; it was simply mid-turn. An unchanged queue cannot tell a dead
+/// hook from a busy agent, but a heartbeat that has not moved since the session STARTED can:
+/// any wired session fires Stop at the end of its very first turn.</para>
+/// </summary>
+public static class HookHeartbeat
+{
+    public static DateTime? Of(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? fi.LastWriteTimeUtc : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// True when the hook is PROVEN not to be wired: the session has been up long enough to
+    /// have ended a turn, and the heartbeat has not moved since it started (or never existed).
+    /// Unknown start time answers false — an unprovable accusation is not made.
+    /// </summary>
+    public static bool ProvenAbsent(DateTime? heartbeatUtc, DateTime? startedUtc, DateTime nowUtc) =>
+        startedUtc is { } started
+        && nowUtc - started >= FirstTurnGrace
+        && (heartbeatUtc is null || heartbeatUtc.Value < started);
+
+    /// <summary>A session gets this long to finish its first turn before a silent heartbeat
+    /// is read as "no hook". Long enough for a slow opening turn, short enough that the
+    /// operator is not watching a replay loop for an hour.</summary>
+    public static readonly TimeSpan FirstTurnGrace = TimeSpan.FromMinutes(10);
+}
+
+/// <summary>
+/// A queued wake line names the mail it announces (<c>… — read ipc/&lt;session&gt;/inbox/&lt;file&gt;</c>).
+/// Once that mail has left the inbox — the agent filed it, or huddle reaped it as acknowledged —
+/// the line is a dead letter: it tells the session to read a path that no longer exists.
+///
+/// <para>2026-12-06: myapp:architect was re-sent a notice for mail it had already filed,
+/// went looking for the named inbox file, found nothing, and reported the queue as broken. The
+/// mail was fine; the QUEUE was stale, because acknowledgement clears the inbox original and
+/// nothing has ever pruned the line that pointed at it.</para>
+/// </summary>
+public static partial class PendingPrune
+{
+    [GeneratedRegex(@"inbox[\\/]([^\\/\s]+\.json)", RegexOptions.IgnoreCase)]
+    private static partial Regex MailRef();
+
+    /// <summary>The mail file a wake line names, or null when it names none (info replies,
+    /// broadcasts, operator notes — all kept, since nothing can prove them stale).</summary>
+    public static string? MailNameIn(string line)
+    {
+        var m = MailRef().Match(line ?? "");
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>
+    /// The lines worth keeping. A line survives unless it names a mail file that
+    /// <paramref name="inboxHas"/> says is gone. Returns null when nothing is stale, so the
+    /// caller can leave the file — and the hook's claim on it — completely alone.
+    /// </summary>
+    public static List<string>? Keep(IEnumerable<string> lines, Func<string, bool> inboxHas)
+    {
+        var keep = new List<string>();
+        var dropped = false;
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var name = MailNameIn(line);
+            if (name is not null && !inboxHas(name)) { dropped = true; continue; }
+            keep.Add(line);
+        }
+        return dropped ? keep : null;
+    }
+}
+
+/// <summary>
+/// Stops the retry tick re-typing the same queue into a session whose hook is not draining it.
+/// 2026-12-05: myapp:architect was resumed without the mail hook, nothing drained its
+/// pending.txt, and the tick typed the same banner into it every time it idled, for hours.
+/// A wake that leaves the queue exactly as it was is evidence the hook is not draining, so that
+/// queue is not woken again until it changes (new mail) or <see cref="Rearm"/> passes (so a
+/// keystroke injection that silently failed is still retried, just not in a tight loop).
+/// </summary>
+public sealed class StalledWakeGuard
+{
+    public static readonly TimeSpan Rearm = TimeSpan.FromMinutes(15);
+
+    private readonly object _lock = new();
+    private readonly Dictionary<string, (PendingStamp Queue, DateTime At)> _woke = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _reported = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <param name="rearmOnTime">
+    /// Whether the <see cref="Rearm"/> timer may re-drive this queue. True while the hook
+    /// might yet drain it — then a keystroke injection that silently failed is still retried.
+    /// False once the hook is PROVEN absent (<see cref="HookHeartbeat.ProvenAbsent"/>): nothing
+    /// will ever drain the queue, so re-typing it every 15 minutes is not a retry, it is a
+    /// distraction in a console doing real work. New mail still re-arms it.
+    /// </param>
+    public bool ShouldRedrive(string session, PendingStamp queue, DateTime nowUtc, bool rearmOnTime = true)
+    {
+        lock (_lock)
+            return !_woke.TryGetValue(session, out var last)
+                   || last.Queue != queue
+                   || (rearmOnTime && nowUtc - last.At >= Rearm);
+    }
+
+    public void Woke(string session, PendingStamp queue, DateTime nowUtc)
+    {
+        lock (_lock)
+        {
+            _woke[session] = (queue, nowUtc);
+            _reported.Remove(session);
+        }
+    }
+
+    /// <summary>True the first time a stall is seen after a wake, so it is reported once.</summary>
+    public bool FirstStall(string session)
+    {
+        lock (_lock) return _reported.Add(session);
+    }
+}
+
 public static class PendingWake
 {
     /// <summary>
@@ -178,6 +322,11 @@ public class IpcManager : IDisposable
     private readonly ConcurrentDictionary<string, HashSet<string>> _delivered = new();
     private readonly object _deliveredLock = new();
 
+    // Mail being announced right now. A delivery lasts as long as the typing does (seconds,
+    // since the injector waits for proof of submit) and is recorded only when it ends, so
+    // without this an inbox rescan in between would queue the same wake line again.
+    private readonly ConcurrentDictionary<string, byte> _announcing = new(StringComparer.OrdinalIgnoreCase);
+
     // Per-path dedupe window — same idea as Orchestrator. Atomic writes
     // (temp + rename) fire Renamed *and* Changed for the same destination;
     // without this we'd process the same mail twice.
@@ -196,6 +345,17 @@ public class IpcManager : IDisposable
         new(); // safePathName → instanceId
     private System.Threading.Timer? _retryTimer;
     private int _retryRunning; // 0/1 re-entrancy guard for the timer callback
+    private readonly StalledWakeGuard _wakeGuard = new();
+
+    /// <summary>
+    /// Record a wake typed into a session outside the retry tick (the delivery path), so the
+    /// tick's stall guard counts it: a queue that wake did not drain is not re-typed at once.
+    /// </summary>
+    public void NoteWake(string safePathName)
+    {
+        if (PendingStamp.Of(PendingPath(safePathName)) is { } stamp)
+            _wakeGuard.Woke(safePathName, stamp, DateTime.UtcNow);
+    }
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(4);
     // Only retry files older than this — fresh arrivals are the FSW's job, and
     // this keeps the timer from racing an in-flight FSW delivery of the same file.
@@ -305,6 +465,66 @@ public class IpcManager : IDisposable
 
     public string PendingPath(string safePathName)
         => Path.Combine(_ipcDir, safePathName, PendingFileName);
+
+    /// <summary>The mail hook's heartbeat file — see <see cref="HookHeartbeat"/>. Written by
+    /// the hook itself, read here; huddle never touches it.</summary>
+    public const string HookAliveFileName = "hook.alive";
+
+    public string HookAlivePath(string safePathName)
+        => Path.Combine(_ipcDir, safePathName, HookAliveFileName);
+
+    /// <summary>
+    /// When the session was started, in UTC — supplied by the host, which owns the roster.
+    /// Null for a session huddle does not know about. Used only to decide whether a silent
+    /// hook heartbeat is provable evidence of a missing hook.
+    /// </summary>
+    public Func<string /*safePathName*/, DateTime?>? SessionStartedUtc;
+
+    /// <summary>
+    /// Drop queued wake lines whose mail has left the inbox, and report how many went.
+    /// Cheap and silent when the queue is clean: it reads, and only claims the file if there
+    /// is actually something stale in it.
+    ///
+    /// <para>Claims by rename, exactly as the hook does, but to its OWN suffix — a drain in
+    /// flight wins the rename and this returns 0, and anything appended meanwhile lands in a
+    /// fresh file that is left alone. Survivors are appended back, so no line is ever lost:
+    /// the worst case is a re-ordered queue.</para>
+    /// </summary>
+    public int PrunePending(string safePathName)
+    {
+        var path = PendingPath(safePathName);
+        var inboxDir = Path.Combine(_ipcDir, safePathName, "inbox");
+        try
+        {
+            if (!File.Exists(path)) return 0;
+            // No inbox directory means nothing can be proven about any line, and treating
+            // every mail as gone would empty the queue. Leave it alone.
+            if (!Directory.Exists(inboxDir)) return 0;
+            if (PendingPrune.Keep(File.ReadAllLines(path), InboxHas) is null) return 0;
+
+            var claim = $"{path}.pruning";
+            try { File.Move(path, claim, overwrite: true); }
+            catch { return 0; }   // hook got there first, or the file vanished — nothing to do
+
+            var lines = File.ReadAllLines(claim);
+            var keep = PendingPrune.Keep(lines, InboxHas) ?? lines.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+            var dropped = lines.Count(l => !string.IsNullOrWhiteSpace(l)) - keep.Count;
+            if (keep.Count > 0) File.AppendAllLines(path, keep);
+            File.Delete(claim);
+            return dropped;
+        }
+        catch (Exception ex)
+        {
+            _log($"IPC: could not prune the wake queue for '{safePathName}': {ex.Message}");
+            return 0;
+        }
+
+        bool InboxHas(string mailName)
+        {
+            try { return File.Exists(Path.Combine(inboxDir, mailName)); }
+            catch { return true; }   // cannot tell — keep the line
+        }
+    }
 
     /// <summary>
     /// Append one wake line to a session's pending-context file. The session's
@@ -456,6 +676,13 @@ public class IpcManager : IDisposable
             try { files = Directory.GetFiles(inbox, "*.json"); }
             catch { continue; }   // no inbox here (workledger, resledger, gitauth…)
 
+            // Stale wake lines are swept wherever they are, not only in watched sessions:
+            // a stopped session's queue is the one most likely to be all dead letters, and
+            // it is what the session reads first when it comes back.
+            var dead = PrunePending(safe);
+            if (dead > 0)
+                _log($"IPC: dropped {dead} stale wake line(s) for '{safe}' — that mail has left the inbox");
+
             // repo_persona -> repo:persona. Only the FIRST underscore separates them;
             // persona names carry their own (architect-2, feature-dev).
             var us = safe.IndexOf('_');
@@ -464,7 +691,7 @@ public class IpcManager : IDisposable
             foreach (var file in files.OrderBy(f => f))
             {
                 IpcMessage? msg;
-                try { msg = TryParse(File.ReadAllText(file), Path.GetFileName(file), _log); }
+                try { msg = ParseMail(File.ReadAllText(file), file); }
                 catch { continue; }   // mid-write or unreadable — the owning scan retries
                 if (msg == null) continue;
 
@@ -535,8 +762,42 @@ public class IpcManager : IDisposable
                 // session which idled after delivery or whose wake was held.
                 try
                 {
-                    if (WakeIdle is { } wake && MailWake.HasPending(PendingPath(kv.Key)))
-                        wake(kv.Key);
+                    var pendingPath = PendingPath(kv.Key);
+
+                    // Dead lines first: a notice for mail the agent has already filed sends it
+                    // hunting for a path that no longer exists. Pruning also shrinks the queue,
+                    // which re-arms the wake below for whatever genuinely is still unread.
+                    var pruned = PrunePending(kv.Key);
+                    if (pruned > 0)
+                        _log($"IPC: dropped {pruned} stale wake line(s) for {kv.Value} — that mail has left the inbox");
+
+                    if (WakeIdle is { } wake && MailWake.HasPending(pendingPath)
+                        && PendingStamp.Of(pendingPath) is { } stamp)
+                    {
+                        var now = DateTime.UtcNow;
+                        // Can this queue EVER drain? The hook's heartbeat answers it; an
+                        // unchanged queue does not (a busy agent looks identical).
+                        var beat = HookHeartbeat.Of(HookAlivePath(kv.Key));
+                        var started = SessionStartedUtc?.Invoke(kv.Key);
+                        var hookAbsent = HookHeartbeat.ProvenAbsent(beat, started, now);
+
+                        if (_wakeGuard.ShouldRedrive(kv.Key, stamp, now, rearmOnTime: !hookAbsent))
+                        {
+                            if (wake(kv.Key)) _wakeGuard.Woke(kv.Key, stamp, now);
+                        }
+                        else if (_wakeGuard.FirstStall(kv.Key))
+                        {
+                            _log(hookAbsent
+                                ? $"IPC: {kv.Value} has queued mail nothing can deliver — its mail hook has not " +
+                                  $"fired once since the session started{(started is { } s ? $" at {s.ToLocalTime():HH:mm}" : "")}, " +
+                                  $"so it was launched without one (a resume by an older huddle). Restart that session " +
+                                  $"to restore delivery; not re-sending until new mail. Queue: {pendingPath}"
+                                : $"IPC: {kv.Value}'s mail queue is still full after a wake" +
+                                  $"{(beat is { } b ? $" (its hook last fired {b.ToLocalTime():HH:mm:ss})" : "")} — most " +
+                                  $"likely mid-turn. Retrying in {StalledWakeGuard.Rearm.TotalMinutes:0} min or on new " +
+                                  $"mail. Queue: {pendingPath}");
+                        }
+                    }
                 }
                 catch { /* a wake is best-effort; never let it kill the tick */ }
             }
@@ -572,7 +833,7 @@ public class IpcManager : IDisposable
             return;
         }
 
-        var msg = TryParse(json, name, _log);
+        var msg = ParseMail(json, fullPath);
         if (msg == null)
         {
             // Unparseable even after repair. Huddle only needs From/Subject to
@@ -597,8 +858,19 @@ public class IpcManager : IDisposable
         // Everything from here is the ANNOUNCEMENT: the console line, the handoff record
         // and the wake. Those are one-shot by design — re-announcing unread mail on every
         // scan is the nag this index exists to prevent.
-        if (announced) return;
+        if (announced || !_announcing.TryAdd(fullPath, 0)) return;
+        try
+        {
+            // Asked again now that this pass owns the file: another may have finished between
+            // the check at the top and here.
+            if (safe.Length == 0 || !AlreadyAnnounced(safe, name))
+                Announce(instanceId, msg, fullPath, name, safe, quiet);
+        }
+        finally { _announcing.TryRemove(fullPath, out _); }
+    }
 
+    private void Announce(string instanceId, IpcMessage msg, string fullPath, string name, string safe, bool quiet)
+    {
         if (!quiet) _log($"IPC [{instanceId}] from {msg.From}: {msg.Subject}");
 
         // A handoff mail is recorded + announced the moment it lands, regardless of
@@ -731,13 +1003,22 @@ public class IpcManager : IDisposable
     // then repair. Owns the logging so the three consumers (session-mail
     // delivery, ReadInbox, orchestrator commands) can't drift apart.
     public static IpcMessage? TryParse(string json, string name, Action<string> log)
+        => TryParse(json, name, log, out _);
+
+    // As above, and additionally hands back the repaired TEXT when a repair was needed
+    // (null when the strict parse succeeded, and null when nothing could be repaired).
+    // A caller that still holds the file the text came from uses it to fix the file
+    // rather than re-repairing it on every read — see ParseMail.
+    public static IpcMessage? TryParse(string json, string name, Action<string> log, out string? repairedJson)
     {
+        repairedJson = null;
         try { return JsonSerializer.Deserialize<IpcMessage>(json); }
         catch (Exception ex)
         {
-            var repaired = TryParseRepaired(json);
+            var repaired = TryParseRepaired(json, out var repairedText);
             if (repaired != null)
             {
+                repairedJson = repairedText;
                 log($"IPC: repaired invalid escapes in {name}");
                 return repaired;
             }
@@ -746,17 +1027,91 @@ public class IpcManager : IDisposable
         }
     }
 
+    // Mail files whose parse was already reported, keyed on path, valued by the
+    // write time it was reported at. The inbox is re-read every RetryInterval, and a
+    // broken file that has not changed has no new news: on 2026-10-24 one mail missing
+    // its closing brace logged "unparseable JSON" every four seconds until it was
+    // cleared. A rewrite (new write time) or a clean parse in between resets it.
+    private readonly ConcurrentDictionary<string, DateTime> _reportedParse =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // TryParse for a mail file on disk, reporting each version of a bad file once.
+    private IpcMessage? ParseMail(string json, string path)
+    {
+        DateTime stamp;
+        try { stamp = File.GetLastWriteTimeUtc(path); }
+        catch { stamp = DateTime.MinValue; }
+
+        var quiet = _reportedParse.TryGetValue(path, out var reported) && reported == stamp;
+        var noticed = false;
+        var msg = TryParse(json, Path.GetFileName(path), line =>
+        {
+            noticed = true;
+            if (!quiet) _log(line);
+        }, out var repairedJson);
+
+        // Repair the FILE, not merely this read. In-memory-only repair left the bad escapes
+        // on disk, so every later run re-read them, re-repaired them and logged the same line
+        // again — and for mail sitting in the inbox of an agent that will never drain it, that
+        // is forever: four mails from 2026-10-15 announced their repair at every launch for
+        // seventeen days. Narrow by design: only text that failed a strict parse and that the
+        // repair turned into something that parses, only once the writer has gone quiet
+        // (LooksComplete), so a half-flushed mail is read but never overwritten with a guess.
+        // The original write time is restored, because mail chronology is read off mtime and
+        // a repair is not a new message.
+        if (repairedJson != null
+            && !string.Equals(repairedJson, json, StringComparison.Ordinal)
+            && LooksComplete(path, json))
+        {
+            try
+            {
+                File.WriteAllText(path, repairedJson);
+                if (stamp != DateTime.MinValue) File.SetLastWriteTimeUtc(path, stamp);
+                _reportedParse.TryRemove(path, out _);
+                return msg;
+            }
+            catch (Exception ex)
+            {
+                // The repaired message is already in hand, so a failed rewrite costs only the
+                // future silence. Say so, then fall through to the report-once bookkeeping
+                // that keeps the retry from logging on every pass.
+                _log($"IPC: could not rewrite repaired {Path.GetFileName(path)}: {ex.Message}");
+            }
+        }
+
+        if (noticed) _reportedParse[path] = stamp;
+        else _reportedParse.TryRemove(path, out _);
+        return msg;
+    }
+
     // Deserialize after repairing invalid backslash escapes. Two passes: the
     // first keeps \" as an escape; if that still doesn't parse, the second
     // treats \" as a literal backslash + closing quote — the trailing-backslash
     // path case ("dir": "X:\Library\") where keeping \" as an escape would eat
     // the string's real closing quote. Returns null if neither pass parses.
-    public static IpcMessage? TryParseRepaired(string json)
+    public static IpcMessage? TryParseRepaired(string json) => TryParseRepaired(json, out _);
+
+    // As above, reporting WHICH repaired text parsed, so a caller holding the file can
+    // write the fix back instead of repeating the repair on every later read.
+    public static IpcMessage? TryParseRepaired(string json, out string? repairedJson)
     {
-        try { return JsonSerializer.Deserialize<IpcMessage>(RepairInvalidEscapes(json)); }
+        var escaped = RepairInvalidEscapes(json);
+        try
+        {
+            var msg = JsonSerializer.Deserialize<IpcMessage>(escaped);
+            repairedJson = escaped;
+            return msg;
+        }
         catch { /* fall through to the quote-literal pass */ }
-        try { return JsonSerializer.Deserialize<IpcMessage>(RepairInvalidEscapes(json, quoteEscapeIsLiteral: true)); }
-        catch { return null; }
+
+        var literal = RepairInvalidEscapes(json, quoteEscapeIsLiteral: true);
+        try
+        {
+            var msg = JsonSerializer.Deserialize<IpcMessage>(literal);
+            repairedJson = literal;
+            return msg;
+        }
+        catch { repairedJson = null; return null; }
     }
 
     // Double backslashes that don't begin a trusted escape inside JSON strings.
@@ -954,8 +1309,10 @@ public class IpcManager : IDisposable
             var name = Path.GetFileName(sessionDir);
             if (name.StartsWith('_')) continue;          // orchestrator dirs, not a session inbox
 
-            // Settle acknowledgements first so the counts below are current.
+            // Settle acknowledgements first so the counts below are current, then drop any
+            // wake line left pointing at mail that has gone — a dead letter is not backlog.
             ReapAcknowledged(name);
+            PrunePending(name);
 
             var queued = 0;
             DateTime? oldest = null;
@@ -1113,7 +1470,7 @@ public class IpcManager : IDisposable
             try
             {
                 var json = File.ReadAllText(file);
-                var msg = TryParse(json, Path.GetFileName(file), _log);
+                var msg = ParseMail(json, file);
                 if (msg != null)
                     messages.Add(msg);
             }

@@ -74,8 +74,21 @@ huddle --checkin --as codex:refactor --all
   `ipc/workledger/catalog/`. If the commands fail, read that directory, confirm nobody holds
   your files, say plainly in your next message that you could not check out, and then work.
 
+## Mail
+
+The other agents can mail you, and you them. Check yours when you start a task and before you
+finish, using the same handle you use for `--as`:
+
+```
+huddle --inbox --as codex:refactor
+```
+
+How the mail works is in `WELCOME.md` in the mail folder; `--inbox` names it when your inbox is
+empty.
+
 ## Everything else about this project
 
-This file covers one thing: working in a shared tree without colliding with the other agents.
+This file covers working in a shared tree without colliding with the other agents, and the mail
+that lets you talk to them.
 For what the project is, how to build it, and its conventions, read `README.md` and `CLAUDE.md`
 in this same directory.

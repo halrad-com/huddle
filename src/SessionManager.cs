@@ -72,6 +72,16 @@ if ($pending) { $pending = $pending.Trim() }
 if (-not $pending) { exit 0 }
 $claim = ""$pending.draining""
 
+# Heartbeat: proof THIS hook ran, written before any early exit below so an empty
+# queue still counts. huddle reads it to tell a session that CANNOT drain its queue
+# (launched by an older huddle, with no --settings) from one that is merely busy
+# mid-turn. Without it the stall detector guessed, and on 2026-12-06 it told the
+# console that otherapp:architect's hook was not running when it was.
+try {
+    $beat = Join-Path (Split-Path -Parent $pending) 'hook.alive'
+    [IO.File]::WriteAllText($beat, (Get-Date).ToUniversalTime().ToString('o'))
+} catch { }
+
 # Claim atomically: absorb any orphaned claim from a crashed prior drain, then
 # rename the live file aside so a concurrent huddle append lands in a fresh one.
 $content = ''
@@ -171,6 +181,38 @@ exit 0
         };
         File.WriteAllText(settingsFile,
             JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>
+    /// The per-session hook wiring every launch path needs: the `--settings` file (mail hook on
+    /// Stop/UserPromptSubmit, claim guard on PreToolUse) and HUDDLE_PENDING, which tells the mail
+    /// hook which queue to drain. Shared by <see cref="Start"/> and the resume paths, because
+    /// Resume once lacked it: on 2026-12-05 a resumed myapp:architect could not drain its
+    /// pending.txt, and the retry tick typed the same mail banner into it every time it idled.
+    /// Non-fatal: without hooks a session can still read its inbox on demand.
+    /// </summary>
+    private (string ClaudeArgs, string EnvSet) MailHookLaunch(SessionInstance instance)
+    {
+        if (Ipc == null) return ("", "");
+        try
+        {
+            var sessionLogDir = Path.Combine(_dataDir, instance.SafePathName);
+            Directory.CreateDirectory(sessionLogDir);
+            var configDir = Directory.GetParent(Ipc.IpcDir)!.FullName;
+            var scriptPath = WriteMailHookScript(configDir);
+            var settingsFile = Path.Combine(sessionLogDir, $"{instance.SafePathName}-hooks.json");
+            WriteMailHookSettings(settingsFile, scriptPath);
+            // Quote the whole assignment: `set VAR=value && ...` captures everything up to
+            // the `&&`, trailing space included, and the hook's -LiteralPath lookups do not
+            // trim. The quotes are not part of the value.
+            return ($" --settings \"{settingsFile}\"",
+                    $"set \"HUDDLE_PENDING={Ipc.PendingPath(instance.SafePathName)}\" && ");
+        }
+        catch (Exception ex)
+        {
+            _log($"[{instance.InstanceId}] mail hook setup failed (continuing without): {ex.Message}");
+            return ("", "");
+        }
     }
 
     // Escape a string for use as a double-quoted argument on a cmd.exe /c line.
@@ -652,29 +694,8 @@ exit 0
             // folds any pending lines onto the operator's own next submit. Both are
             // scoped to this session via `--settings <file>` — nothing global is
             // touched. HUDDLE_PENDING tells the hook which file to drain.
-            var hookPendingSet = "";
-            if (Ipc != null)
-            {
-                try
-                {
-                    var configDir = Directory.GetParent(Ipc.IpcDir)!.FullName;
-                    var scriptPath = WriteMailHookScript(configDir);
-                    var settingsFile = Path.Combine(sessionLogDir, $"{instance.SafePathName}-hooks.json");
-                    WriteMailHookSettings(settingsFile, scriptPath);
-                    claudeArgs += $" --settings \"{settingsFile}\"";
-                    // Quote the whole assignment: `set VAR=value && ...` captures
-                    // everything up to the `&&`, trailing space included, and the
-                    // hook's -LiteralPath lookups do not trim. The quotes are not
-                    // part of the value.
-                    hookPendingSet = $"set \"HUDDLE_PENDING={Ipc.PendingPath(instance.SafePathName)}\" && ";
-                }
-                catch (Exception ex)
-                {
-                    // Non-fatal: without hooks the session simply won't auto-receive
-                    // mail as context (it can still read its inbox on demand).
-                    _log($"[{instance.InstanceId}] mail hook setup failed (continuing without): {ex.Message}");
-                }
-            }
+            var (hookArgs, hookPendingSet) = MailHookLaunch(instance);
+            claudeArgs += hookArgs;
 
             // Git credential-request logging. Point this session's git at a
             // per-session system config that runs a logging helper
@@ -1144,12 +1165,16 @@ exit 0
         // orphans and the reaper archived them mid-session — and because HandleClaim
         // reaps before computing overlaps, the next claimant on the same file archived
         // the resumed agent's claim and was told there was no overlap (a false all-clear).
-        var envPrefix = $"title huddle-resume: {instance.InstanceId} && set BUN_CRASH_REPORTER_URL= && " +
-                        BuildLedgerEnvSet(instance.InstanceId, instance.RepoName, instance.SessionId.Value.ToString(), instance.Root);
+        // The label and persona match Start's, so a resumed window reads as its identity in the
+        // statusline rather than as an anonymous `huddle-resume: guid` (2026-12-05: the operator
+        // was renaming recovered windows by hand to tell them apart).
+        // Watched like a started session, so mail to a resumed identity is announced.
+        Ipc?.EnsureMailbox(instance.SafePathName);
+        Ipc?.Watch(instance.SafePathName, instance.InstanceId);
         var psi = new ProcessStartInfo
         {
             FileName = "cmd.exe",
-            Arguments = $"/c {envPrefix}\"{_claudePath}\" --resume {instance.SessionId.Value}",
+            Arguments = ResumeArguments(instance),
             WorkingDirectory = instance.Root,
             UseShellExecute = true,
         };
@@ -1182,6 +1207,126 @@ exit 0
             _log($"resume: failed to launch — {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// The cmd.exe argument line for <see cref="Resume"/>: the same identity, ledger env and
+    /// hook wiring as <see cref="Start"/>, then `claude --resume`. Public so the shape is tested.
+    /// </summary>
+    public string ResumeArguments(SessionInstance instance)
+    {
+        var (hookArgs, hookPendingSet) = MailHookLaunch(instance);
+        var envPrefix = $"title huddle-resume: {instance.InstanceId} && set BUN_CRASH_REPORTER_URL= && " +
+                        $"set CLAUDE_SESSION_LABEL={instance.InstanceId} && " +
+                        (string.IsNullOrEmpty(instance.ActivePersona) ? "" : $"set CLAUDE_PERSONA={instance.ActivePersona} && ") +
+                        BuildLedgerEnvSet(instance.InstanceId, instance.RepoName, instance.SessionId!.Value.ToString(), instance.Root) +
+                        hookPendingSet;
+        return $"/c {envPrefix}\"{_claudePath}\" --resume {instance.SessionId.Value}{hookArgs}";
+    }
+
+    /// <summary>
+    /// Recover a roster entry: register it under its recorded identity, then resume it through
+    /// <see cref="Resume"/>, so it is ADOPTED, with the identity's title, label, ledger env,
+    /// status row and claims. 2026-12-05: recover used to go through
+    /// <see cref="ResumeTranscript"/>, which adopts only a transcript a tracked instance
+    /// already owns. After a huddle restart none do, so 20 recovered sessions ran untracked
+    /// while their transcripts told them which identity they were.
+    /// </summary>
+    public bool RecoverRosterEntry(SessionStateEntry entry)
+    {
+        var existed = _instances.ContainsKey(entry.InstanceId);
+        var instance = PrepareRecover(entry, out var reason);
+        if (instance == null)
+        {
+            _log($"recover: {reason}");
+            return false;
+        }
+        if (Resume(instance.InstanceId)) return true;
+        if (!existed) _instances.Remove(instance.InstanceId); // nothing launched: leave no empty row
+        return false;
+    }
+
+    /// <summary>
+    /// Put a session that crashed DURING this run on the recover roster. The roster used to
+    /// hold only sessions found dead at startup, so on 2026-12-05 the two sessions closed at
+    /// 05:14 were not on it, and `recover all` relaunched 20 stale ones from earlier runs
+    /// instead. Being the newest entry for its identity, it supersedes the older ones on the
+    /// next save; restarting or resuming the identity supersedes it in turn. A clean stop is
+    /// not held. Nothing without a session id is held, because there would be nothing to resume.
+    /// </summary>
+    public void HoldCrashed(SessionInstance instance)
+    {
+        if (instance.SessionId is not { } sessionId) return;
+        var sid = sessionId.ToString();
+        lock (Recoverable)
+        {
+            if (Recoverable.Any(r => r.SessionId == sid)) return;
+            Recoverable.Add(new SessionStateEntry
+            {
+                InstanceId = instance.InstanceId,
+                RepoName = instance.RepoName,
+                Persona = instance.ActivePersona,
+                StartedAt = instance.StartedAt ?? DateTime.Now,
+                SessionId = sid,
+                Status = "recoverable",
+                DiedAt = DateTime.Now,
+                DeclaredPurpose = instance.DeclaredPurpose,
+                Project = instance.Project,
+            });
+        }
+    }
+
+    /// <summary>
+    /// The registration half of <see cref="RecoverRosterEntry"/>, separate so it can be tested
+    /// without launching a console. Registers (or reuses the dead row of) the entry's EXACT id,
+    /// suffix included, so `app:architect-2` comes back as `-2` and not as whatever slot is free.
+    /// Refuses, with the reason, when there is no session id, the repo is unregistered, the
+    /// conversation is already running, or the identity is already live: tracked, or alive on
+    /// disk but untracked. A second session on a live identity is a twin: one mailbox, one
+    /// claim owner, two writers.
+    /// </summary>
+    public SessionInstance? PrepareRecover(SessionStateEntry entry, out string? reason)
+    {
+        reason = null;
+        if (!Guid.TryParse(entry.SessionId, out var sessionId))
+        {
+            reason = $"'{entry.InstanceId}' has no session id — nothing to resume. 'recover dismiss' to archive it.";
+            return null;
+        }
+        if (!_repos.TryGetValue(ResolveRepoName(entry.RepoName), out var def))
+        {
+            reason = $"repo '{entry.RepoName}' is not registered — cannot pick a working directory.";
+            return null;
+        }
+        var running = _instances.Values.FirstOrDefault(i => i.IsAlive && i.SessionId == sessionId);
+        if (running != null)
+        {
+            reason = $"session {sessionId} is still running as '{running.InstanceId}'.";
+            return null;
+        }
+        _instances.TryGetValue(entry.InstanceId, out var existing);
+        if (existing is { IsAlive: true })
+        {
+            reason = $"'{entry.InstanceId}' is already live (session {existing.SessionId}) — not starting a twin. " +
+                     "'recover dismiss <n>' archives this entry.";
+            return null;
+        }
+        if (IsLiveButUntracked(entry.InstanceId, out var pid))
+        {
+            reason = $"'{entry.InstanceId}' is already live (PID {pid}, not tracked by this huddle) — not starting a twin.";
+            return null;
+        }
+
+        var instance = existing ?? new SessionInstance(entry.InstanceId, def);
+        lock (instance.Lock)
+        {
+            instance.SessionId = sessionId;
+            instance.ActivePersona = entry.Persona;
+            instance.DeclaredPurpose = entry.DeclaredPurpose;
+            instance.Project = entry.Project;
+        }
+        _instances[entry.InstanceId] = instance;
+        return instance;
     }
 
     /// <summary>
@@ -1292,12 +1437,15 @@ exit 0
         // `huddle --claim` refuses loudly rather than writing an ownerless claim — the
         // fail-loud direction, and the reason there is nothing to adopt in that case.
         var known = _instances.Values.FirstOrDefault(i => i.SessionId.HasValue && i.SessionId.Value == guid);
+        // A known identity gets its mail hook too; an unknown transcript has no queue to drain.
+        var (hookArgs2, hookPendingSet2) = known != null ? MailHookLaunch(known) : ("", "");
         var envPrefix2 = $"title huddle-resume: {guid} && set BUN_CRASH_REPORTER_URL= && " +
-                         BuildLedgerEnvSet(known?.InstanceId ?? "", known?.RepoName ?? "", guid.ToString(), known?.Root ?? "");
+                         BuildLedgerEnvSet(known?.InstanceId ?? "", known?.RepoName ?? "", guid.ToString(), known?.Root ?? "") +
+                         hookPendingSet2;
         var psi2 = new ProcessStartInfo
         {
             FileName = "cmd.exe",
-            Arguments = $"/c {envPrefix2}\"{_claudePath}\" --resume {guid}",
+            Arguments = $"/c {envPrefix2}\"{_claudePath}\" --resume {guid}{hookArgs2}",
             WorkingDirectory = workDir,
             UseShellExecute = true,
         };

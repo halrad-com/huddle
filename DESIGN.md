@@ -256,6 +256,89 @@ ConsoleUI (docs / open verbs)         never touches the filesystem directly
 - **No store:** scratchpad files are the persistence; parsing is fresh per call (cheap; a cache can drop behind `IDocumentSource` if ever needed).
 - **Clickable:** titles are emitted as OSC 8 hyperlinks (URI built via `new Uri(path).AbsoluteUri`); `open <n>` is the guaranteed fallback against the last listing.
 
+### Document lifecycle: sort, archive, CURRENT.md
+
+Phases 1-2 of [`docs/superpowers/specs/2026-12-05-document-lifecycle-design.md`](docs/superpowers/specs/2026-12-05-document-lifecycle-design.md)
+(plan: [`docs/superpowers/plans/2026-12-06-document-lifecycle-plan.md`](docs/superpowers/plans/2026-12-06-document-lifecycle-plan.md)).
+The goal: an agent reading a repo's docs can tell current from history. User-facing
+behavior is in the README ("Current vs history"); this section is the internals.
+
+```
+ConsoleUI  docs sort / archived / archive / current
+    |
+    +-- DocInventory.Scan(repo, root, manifestTags, claimed, git)   one scan per verb
+    |       walks docs/**/*.md + root *.md (DocumentLog.SafeEnumerateMarkdown),
+    |       reads front matter through a FileShare.ReadWrite|Delete stream,
+    |       and runs 3 git calls per worktree (log / ls-files / diff HEAD) for
+    |       last-commit time, tracked and dirty. Linked worktrees add calls only
+    |       when they hold a branch-only doc.
+    |       -> DocClassifier.Classify       the ONLY place a kind is decided:
+    |                                       archive path > front matter > manifest tag
+    |                                       > path rules > Unsorted
+    |       -> DocFile(Repo, RelPath, FullPath, Title, Class, LastCommitUtc,
+    |                  Tracked, Dirty, Branch, Claimed)
+    |
+    +-- DocSort.Build(files, archiveDays, now) -> RepoSort
+    |       durable / feature sets (by slug) / session series (by series key) /
+    |       unsorted; DocSet.Candidate + reason (DocSort.DocReason shared with
+    |       the archiver's refusals). Branch-only docs never supersede.
+    |
+    +-- DocSortView        pure text: SummaryLine, RepoBlock, Expand, JanitorLine,
+    |                      ArchivePrompt, BatchPrompt
+    |
+    +-- DocArchiver        Plan / PlanBatch -> ArchivePlan (moves, inbound links,
+    |                      refusal) ; Execute -> ArchiveResult ; WriteCurrent
+    |
+    +-- CurrentDoc         Render / ListedPaths / IsOutOfDate for docs/CURRENT.md
+```
+
+**Decisions that carry weight:**
+
+- **Single classification point.** `DocClassifier.Classify` is called only from
+  `DocInventory.Scan`. Sort, CURRENT.md, the archiver and the prompts all consume the
+  resulting `DocFile`/`DocSet`, so a doc cannot be "feature" in one view and "unsorted" in
+  another. `docs/archive/**` is checked before any other rule; `docs/CURRENT.md` is durable.
+- **Archive is git, never a file copy.** `git mv` each move (subfolders move whole), write
+  `docs/archive/INDEX.md` and `docs/CURRENT.md`, `git add` exactly those, then
+  `git commit -- <paths>` — a pathspec commit, so another session's staged work never rides
+  along. Every path-taking git call carries `--literal-pathspecs`; without it git reads
+  `[`/`]`/`*` in a filename as a glob and can match another session's file.
+- **Refusals before anything moves.** Plan refuses on kind (durable/unsorted), on any doc
+  reason (untracked, dirty, branch-only, claimed), an unsafe target (leading dot, invalid
+  file-name characters, trailing dot/space, a feature slug of `sessions`, anything outside
+  `docs/archive/`), a foreign doc inside a moving folder, a dirty folder, a target
+  collision, or an existing target. Execute refuses again if `INDEX.md`/`CURRENT.md` has
+  staged changes, and runs one `git status --porcelain --untracked-files=all` over every
+  source path plus both generated files — any output means something changed since
+  planning, and nothing moves.
+- **Rollback.** A failed step reverses the moves last-first, restores the generated files'
+  exact bytes, and resets only the paths it touched; `index.lock` errors are retried 3 times,
+  200 ms apart. A rollback that could not restore everything sets
+  `ArchiveResult.RollbackIncomplete`, and a `candidates` batch stops there.
+- **A commit that landed is kept.** HEAD is read before the commit; if git reports failure
+  (a timeout, a hook's non-zero exit after the commit object exists) but HEAD advanced, the
+  archive is reported committed and not rolled back. The commit gets its own timeout,
+  `DocArchiver.CommitTimeoutMs` (300 s), because repo hooks may spawn processes per file.
+- **Timeouts.** `GitHelper.Run` reads stdout and stderr concurrently for every caller (no
+  pipe deadlock), and kills the process tree on timeout only when the caller passes an
+  explicit timeout (`RunRaw(root, args, timeoutMs)`); older two-argument callers still wait
+  for git to exit. Git output is decoded as UTF-8.
+- **Batch planning is one pass.** `DocArchiver.PlanBatch` walks and reads the repo's markdown
+  once for every candidate's inbound-link scan, pruning dot-directories and `node_modules`
+  during the walk, and prints `planning <N> sets in <repo>…` first.
+- **Write verbs are console-only.** `docs archive` and `docs current` prompt with
+  `Console.ReadLine` and are reachable only from the operator's console loop — no IPC
+  command or agent can trigger them. Nothing is ever pushed or deleted.
+- **CURRENT.md is derived, not authored.** `CurrentDoc.Render` lists durable docs and
+  non-candidate feature sets as backticked paths with no dates; `IsOutOfDate` compares the
+  listed paths, so `docs sort` can say when it needs regenerating. The agent-facing rule to
+  read it first lives in `personas/_shared.md` ("Current vs history").
+- **Archived docs disappear from listings, not from search.** `DocClassifier.IsArchivedPath`
+  filters every `docs` view except `docs archived`; `find` labels hits `(archived)`. A
+  scratchpad-declared doc whose file was archived is found at its new location
+  (`DocumentLog.ArchivedLocation`) and listed with a `(archived → <path>)` note — huddle
+  never edits a scratchpad.
+
 ## Tech Stack
 
 - **C# / .NET 8.0** — Console application
@@ -794,16 +877,25 @@ committed work stays in git; uncommitted dirty files get a warning in the log.
 
 Dead is not disposable. When recovery finds a `state.json` entry whose process is gone
 (or fails the PID-identity check), the entry is retained as `"status": "recoverable"`
-instead of dropped, and every subsequent save carries the roster forward. The startup
-banner announces `N session(s) recoverable — 'recover' to list.`
+instead of dropped, and every subsequent save carries the roster forward. A session that
+**crashes during the run** (including a closed window, 0xC000013A) is held the same way;
+a clean stop is not. The startup banner announces `N session(s) recoverable — 'recover' to list.`
+
+**One entry per identity.** Every save prunes the roster: an entry goes when its identity
+(the exact instance id, so `app:architect-2` is its own) is live, or its conversation is
+live; of the rest, only the newest per identity stays. Pruned entries are archived as
+`superseded`. Without this the roster never drained: it reached 20 entries, and on
+2026-12-05 `recover all` relaunched five copies of one identity
+(`docs/2026-12-05-recover-all-ghost-sessions.md`).
 
 `recover` lists each dead session with its **persona**, **declared purpose** (captured
 at spawn from the task prompt; falls back to the transcript's opening user turn),
 **last evidence** (transcript last-write), and the ready-to-run resume command.
-`recover <n>` / `recover all` relaunch via the same spawn path as `resume` (still
-refusing live sessions), and inherit its adoption: when the transcript belongs to a
-tracked instance, the relaunched console becomes that instance's live process; when it
-belongs to none, it launches untracked and unable to claim. `recover dismiss` archives.
+`recover <n>` / `recover all` register the entry under its recorded identity, suffix
+included, and relaunch it through `resume`, so the console is **adopted** as that
+identity: its title, statusline label, ledger env, `status` row and claims. They refuse
+an identity that is already live, tracked or alive on disk, rather than start a twin.
+`recover all` relaunches one entry per identity, the newest. `recover dismiss` archives.
 Nothing is ever deleted — removals append to `logs/state-archive.jsonl`.
 
 **Topology-aware ordering:** workers report to hubs (the session that dispatched them,
@@ -921,7 +1013,7 @@ session directly. Auto-fire is an escape hatch from the relay problem, not a bli
 override — architect still narrates its plan before firing.
 
 `direct` always addresses `huddle:architect` (the architect running in the huddle repo,
-canonical name "myapp"). Multi-architect dispatch (directing a per-repo architect)
+canonical name "seatbelt"). Multi-architect dispatch (directing a per-repo architect)
 is a later enhancement.
 
 ## Shared Context: context.md
@@ -948,7 +1040,7 @@ Last updated: 2026-02-21 03:15:00
 ## Project Structure
 
 ```
-myapp/
+seatbelt/
     huddle.sln
     huddle.json                 -- Session config (all repos)
     context.md                  -- Shared session awareness (auto-generated)
@@ -1017,6 +1109,10 @@ run it from the repo root or use `--config` to point at the config.
 | `conflicts` | Show file claim overlaps across sessions. Reads both the freeform `workledger/*.md` files and the structured `workledger/claims/` files — written by agents via `huddle --claim` and by the orchestrator for dispatched work; lists active claims even when no overlap. | `conflicts` |
 | `replay <repo>` | Run the repo's captured regression tests (MBXHVAL capture suites in `MBXHVAL/tests/suites/captures/`) against its live test instance via `mbxhval`, and report pass/fail. Needs `mbxhvalPath` in `huddle.json`. See [Capture Replay](#capture-replay-replay-verb). | `replay myapp` |
 | `docs [plans\|churn]` | List artifacts sessions declared in their scratchpads, newest first. Default = Docs (deliverables); `plans` adds Plans; `churn` adds git working-tree changes (binaries/build output filtered). Clickable (OSC 8) with `open <n>` fallback. See [Document log](#document-log). | `docs churn` |
+| `docs sort [@repo] [group]` | Read-only. Sort docs into durable / feature / session / unsorted per repo and show archive candidates (`docArchiveDays`). Groups: `durable`, `features`, `session`, `unsorted`, `candidates`. See [Document lifecycle](#document-lifecycle-sort-archive-currentmd). | `docs sort @app candidates` |
+| `docs archived [@repo]` | List docs under `docs/archive/`, which every other listing hides. | `docs archived @app` |
+| `docs archive <slug\|n\|candidates> [@repo]` | Plan, show and — only after `y` — `git mv` a set into `docs/archive/`, update `INDEX.md` and `CURRENT.md`, and make one pathspec-limited local commit per set. Never pushes. | `docs archive feature-ledger @app` |
+| `docs current @repo` | Regenerate `docs/CURRENT.md` and commit it alone, after `y`. | `docs current @app` |
 | `open <n>` | Open the nth entry from the last `docs` listing via the OS file handler. | `open 1` |
 | `scan` | Re-scan `_huddle/inbox/` for command files the watcher missed. | `scan` |
 | `ver` | Print huddle's build version — branch, commit, build time (`BuildInfo`). | `ver` |

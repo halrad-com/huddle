@@ -62,7 +62,7 @@ public static class GitLogStats
     /// <summary>
     /// Commit times only, for the heatmap's year-wide pass. Deliberately NOT
     /// <see cref="Collect"/>: `--numstat` walks every diff and costs ~39s on a repo the
-    /// size of ReferenceCode, against ~0.03s without it, and the graph needs nothing but
+    /// size of LegacyRepo, against ~0.03s without it, and the graph needs nothing but
     /// the timestamps. Empty for a non-repo.
     /// </summary>
     public static IReadOnlyList<DateTimeOffset> CommitTimesSince(string repoRoot, DateTimeOffset since)

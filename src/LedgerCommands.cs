@@ -78,6 +78,43 @@ public static class LedgerCommands
         BuildRepoResolver(claimsDir)?.Invoke(repoName);
 
     /// <summary>
+    /// The registered name for a repo name or alias in any casing. Null for a name huddle.json
+    /// does not know, and <paramref name="registryRead"/> says whether that means "not
+    /// registered" or only "no registry could be read".
+    ///
+    /// <para>An alias is a way to NAME a repo, never a second repo (I019). Both stores the
+    /// command line writes are read back by name, so anything recorded under an alias is
+    /// invisible to whoever asks for the real one: a ledger view that says nothing is held, and
+    /// a catalog that lends one file out twice. Same precedence as
+    /// <see cref="RepoRoots"/>: names win over aliases, first registration wins.</para>
+    /// </summary>
+    public static string? RegisteredName(string claimsDir, string? name, out bool registryRead)
+    {
+        registryRead = false;
+        try
+        {
+            var configPath = FindConfig(claimsDir);
+            if (configPath == null) return null;
+            var sessions = HuddleConfig.Load(configPath).Sessions
+                .Where(s => !string.IsNullOrWhiteSpace(s.Name)).ToList();
+            registryRead = sessions.Count > 0;
+            var want = (name ?? "").Trim();
+            bool Is(string? candidate) => string.Equals(candidate, want, StringComparison.OrdinalIgnoreCase);
+            return (sessions.FirstOrDefault(s => Is(s.Name))
+                    ?? sessions.FirstOrDefault(s => s.Aliases?.Any(Is) == true))?.Name;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The registered name when there is one, otherwise the name exactly as given: an
+    /// unreadable config must never cost an agent its claim.</summary>
+    public static string CanonicalRepo(string claimsDir, string name) =>
+        string.IsNullOrWhiteSpace(name) ? name : RegisteredName(claimsDir, name, out _) ?? name;
+
+    /// <summary>
     /// The inverse of the resolver: the REGISTERED repo name for an absolute checkout root, or
     /// null when no config can be read or no session lives there.
     ///
@@ -152,12 +189,19 @@ public static class LedgerCommands
     /// directory that holds this claims dir, or null if there is nothing there to read.
     /// A HUDDLE_CLAIMS pointed somewhere else entirely simply finds no config and degrades.
     /// </summary>
-    private static string? FindConfig(string claimsDir)
+    /// <summary>&lt;configDir&gt; from &lt;configDir&gt;/ipc/workledger/claims; null when the path is too short.</summary>
+    private static string? ConfigDirFor(string claimsDir)
     {
         var dir = Path.GetDirectoryName(                       // <configDir>
             Path.GetDirectoryName(                             // ipc
                 Path.GetDirectoryName(                         // workledger
                     Path.GetFullPath(claimsDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))));
+        return string.IsNullOrEmpty(dir) ? null : dir;
+    }
+
+    private static string? FindConfig(string claimsDir)
+    {
+        var dir = ConfigDirFor(claimsDir);
         if (string.IsNullOrEmpty(dir)) return null;
 
         var huddle = Path.Combine(dir, "huddle.json");
@@ -292,6 +336,7 @@ public static class LedgerCommands
         if (!AllRelative(rest, "claim", outLine)) return Usage;
         if (!TryContext(env, outLine, out var claimsDir, out var instance, out var repo, out var guid))
             return Usage;
+        WarnIfIdentityLiveElsewhere(claimsDir, instance, guid, outLine);
         if (!string.IsNullOrEmpty(repoOverride))
         {
             // A cross-repo claim: the root is the NAMED repo's registered root, never this
@@ -303,7 +348,7 @@ public static class LedgerCommands
                 outLine($"huddle --claim: --repo '{repoOverride}' is not a registered repo in huddle.json (or no config could be read). Nothing recorded.");
                 return Usage;
             }
-            repo = repoOverride;
+            repo = CanonicalRepo(claimsDir, repoOverride);
             env = Override(env, "HUDDLE_REPO_ROOT", root);
         }
         if (string.IsNullOrEmpty(repo))
@@ -414,7 +459,7 @@ public static class LedgerCommands
         // this session's own. The flag used to be parsed and thrown away, and release matched on
         // path alone, so releasing AGENTS.md in one repo dropped this session's claim on every
         // other repo's AGENTS.md too. A session with no repo recorded keeps the old reach.
-        var repo = !string.IsNullOrWhiteSpace(repoOverride) ? repoOverride : ownRepo;
+        var repo = !string.IsNullOrWhiteSpace(repoOverride) ? CanonicalRepo(claimsDir, repoOverride) : ownRepo;
         var scope = string.IsNullOrWhiteSpace(repo) ? null : repo;
 
         // The guid keeps a session from releasing a same-named twin's claim (I016). The resolver
@@ -442,8 +487,27 @@ public static class LedgerCommands
             outLine("HUDDLE_CLAIMS is not set - cannot locate the ledger.");
             return Usage;
         }
+        // Claims an older huddle recorded under an alias are shown, and matched, by the repo's
+        // registered name, so both spellings of the question get the same answer (I019).
+        var claims = new WorkLedgerClaims(claimsDir, outLine).ReadAll()
+            .Select(c => c with { Repo = CanonicalRepo(claimsDir, c.Repo) }).ToList();
+
         var repoFilter = rest.Length > 0 ? rest[0] : null;
-        var text = LedgerCli.Describe(new WorkLedgerClaims(claimsDir, outLine).ReadAll(), repoFilter);
+        if (!string.IsNullOrWhiteSpace(repoFilter))
+        {
+            var registered = RegisteredName(claimsDir, repoFilter, out var registryRead);
+            // "No claims in X" is an all-clear, and it must not be given for a repo that does not
+            // exist. A name that is no longer registered but still holds claims is shown.
+            if (registered == null && registryRead &&
+                !claims.Any(c => c.Repo.Equals(repoFilter, StringComparison.OrdinalIgnoreCase)))
+            {
+                outLine($"huddle --ledger: '{repoFilter}' is not a registered repo in huddle.json, so this is not an " +
+                        "all-clear. Run `huddle --ledger` with no repo to see everything.");
+                return Usage;
+            }
+            repoFilter = registered ?? repoFilter;
+        }
+        var text = LedgerCli.Describe(claims, repoFilter);
         foreach (var line in text.TrimEnd().Split('\n'))
             outLine(line.TrimEnd());
         return Ok;
@@ -661,8 +725,54 @@ public static class LedgerCommands
         if (string.IsNullOrEmpty(instance))
         {
             outLine("HUDDLE_INSTANCE is not set - a claim with no owner is useless.");
+            // A session id with no identity is a transcript resumed outside any tracked
+            // instance. 2026-12-05: one such session read the identity its old system prompt
+            // named, set HUDDLE_INSTANCE to it by hand, and claimed as the live session of that
+            // name in another window. Say plainly not to.
+            if (!string.IsNullOrEmpty(guid))
+                outLine("This session was resumed from a transcript huddle does not track, so it has no identity. " +
+                        "Do NOT set HUDDLE_INSTANCE to the identity your instructions name: that identity may be " +
+                        "live in another window, and borrowing it makes you its twin. Ask the operator to " +
+                        "`recover` this session, which adopts it under its identity.");
             return false;
         }
+        repo = CanonicalRepo(claimsDir, repo);
         return true;
+    }
+
+    /// <summary>
+    /// Warn when huddle's state file records this claim's identity as live under a DIFFERENT
+    /// session id than the claimant's HUDDLE_GUID: two sessions are using one identity.
+    /// 2026-12-05: an unadopted, recovered session claimed as `workspace:researcher` while the
+    /// tracked researcher ran in another window.
+    /// <para>A detector, not a gate: it must never block or refuse a claim (a stale state file
+    /// would block legitimate work), and it names no culprit, only the two ids. It says
+    /// nothing without a HUDDLE_GUID, because without one there is no evidence. Off switch:
+    /// the <c>claimIdentityWarning</c> setting. Any read failure means silence.</para>
+    /// </summary>
+    private static void WarnIfIdentityLiveElsewhere(string claimsDir, string instance, string guid, Action<string> outLine)
+    {
+        if (string.IsNullOrEmpty(guid)) return;
+        try
+        {
+            var configPath = FindConfig(claimsDir);
+            if (configPath != null)
+            {
+                try { if (!HuddleConfig.Load(configPath).Settings.Bool("claimIdentityWarning")) return; }
+                catch { /* unreadable config: the default (on) applies */ }
+            }
+
+            var configDir = ConfigDirFor(claimsDir);
+            if (configDir == null) return;
+            var live = SessionState.LoadEntries(Path.Combine(configDir, "logs", "state.json"))
+                .FirstOrDefault(e => e.Status == "live" && !string.IsNullOrEmpty(e.SessionId) &&
+                                     e.InstanceId.Equals(instance, StringComparison.OrdinalIgnoreCase));
+            if (live == null || string.Equals(live.SessionId, guid, StringComparison.OrdinalIgnoreCase)) return;
+
+            outLine($"WARNING: huddle's state file records '{instance}' as live under session {live.SessionId}, " +
+                    $"but this shell's HUDDLE_GUID is {guid}. Two sessions are using one identity, so they share " +
+                    "one mailbox and one claim owner. The claim is recorded; tell the operator before you edit.");
+        }
+        catch { /* a detector never costs the claim */ }
     }
 }

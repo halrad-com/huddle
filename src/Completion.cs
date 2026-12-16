@@ -47,7 +47,7 @@ public static class Verbs
         new("messages",  "messages <instance>      List a session's inbox", "comms"),
         new("delegate",  "delegate \"desc\" to <inst>   Delegate a task", "comms"),
         new("handoffs",  "handoffs [@repo] [n]     Recent agent-to-agent handoffs", "comms"),
-        new("docs",      "docs [plans|churn] [@repo] [kw] [-Nw]   List doc artifacts", "insight"),
+        new("docs",      "docs [plans|churn|sort|archived|archive|current] [@repo] [kw] [-Nw]   List doc artifacts", "insight"),
         new("open",      "open <n> | <words>       Open a listed doc, or the one doc matching", "insight"),
         new("find",      "find <kw> [@repo] [-Nw]  Search docs, sessions, notes, mail", "insight"),
         new("history",   "history [@repo] [kw] [-Nw]   Browse past sessions", "insight"),

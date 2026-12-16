@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -36,7 +37,19 @@ public static class PromptInjector
     private const uint OPEN_EXISTING = 3u;
     private const ushort KEY_EVENT = 0x0001;
     private const ushort VK_RETURN = 0x0D;
-    private const int HELPER_TIMEOUT_MS = 5000;
+
+    /// <summary>How long the helper watches for proof that its first Enter submitted before it
+    /// presses Enter again. The hook has been seen to take up to 1.8 s to run.</summary>
+    public const int SubmitConfirmMs = 3000;
+    private const int SubmitPollMs = 50;
+
+    /// <summary>When the parent gives up on the helper: five seconds for the typing itself,
+    /// plus the time it may legitimately spend waiting in <see cref="Submit"/>.</summary>
+    public const int HelperTimeoutMs = 5000 + SubmitConfirmMs;
+
+    // One injection per console at a time. Two writers would interleave their keystrokes
+    // into one garbled line, and waiting for the hook makes an overlap easy to hit.
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> Typing = new();
 
     // Exit code the helper returns when it declines to inject because the
     // operator is actively at the target console (see OperatorBusy). Distinct
@@ -57,9 +70,8 @@ public static class PromptInjector
     // Submit timing. Injected text arrives as a keystroke burst, which the
     // recipient's editor coalesces as a paste; an Enter inside that window
     // becomes a literal newline, not a submit. Drain long enough to exit the
-    // window, then follow with a second Enter as a no-op-if-submitted retry.
+    // window; Submit then presses Enter again only if the first did not take.
     private const int PasteWindowDrainMs = 350;
-    private const int SecondEnterDelayMs = 300;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
 
     /// <summary>
@@ -76,8 +88,13 @@ public static class PromptInjector
     /// caller is expected to retry later (auto-nudges retry via IpcManager's
     /// periodic inbox rescan). Explicit operator actions (the `say` verb) pass
     /// force=true to deliver immediately regardless.
+    ///
+    /// <paramref name="heartbeatPath"/> is the target session's hook.alive file, which its
+    /// mail hook touches on every submit. It is how the helper knows its Enter worked; see
+    /// <see cref="Submit"/>. Blocks until that is known, so up to a few seconds.
     /// </summary>
-    public static bool Inject(int targetPid, string text, Action<string> log, bool force = false)
+    public static bool Inject(
+        int targetPid, string text, Action<string> log, string? heartbeatPath, bool force = false)
     {
         if (targetPid <= 0)
         {
@@ -101,16 +118,19 @@ public static class PromptInjector
             return false;
         }
 
-        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
-            Arguments = force ? $"--inject {targetPid} {b64} --force" : $"--inject {targetPid} {b64}",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
         };
+        foreach (var arg in HelperArgs(targetPid, text, heartbeatPath, force)) psi.ArgumentList.Add(arg);
 
+        // Someone is already typing there. An auto-nudge steps aside (the caller retries);
+        // the operator's own `say` waits its turn.
+        var turn = Typing.GetOrAdd(targetPid, _ => new SemaphoreSlim(1, 1));
+        if (!turn.Wait(force ? HelperTimeoutMs : 0)) return false;
         try
         {
             using var child = Process.Start(psi);
@@ -119,10 +139,10 @@ public static class PromptInjector
                 log("PromptInjector: helper child failed to start");
                 return false;
             }
-            if (!child.WaitForExit(HELPER_TIMEOUT_MS))
+            if (!child.WaitForExit(HelperTimeoutMs))
             {
                 try { child.Kill(); } catch { /* best effort */ }
-                log($"PromptInjector: helper timed out after {HELPER_TIMEOUT_MS}ms (PID {targetPid})");
+                log($"PromptInjector: helper timed out after {HelperTimeoutMs}ms (PID {targetPid})");
                 return false;
             }
             if (child.ExitCode == HELD_EXIT)
@@ -147,6 +167,55 @@ public static class PromptInjector
             log($"PromptInjector: helper spawn failed — {ex.Message}");
             return false;
         }
+        finally { turn.Release(); }
+    }
+
+    /// <summary>The helper's command line. The text and the path travel as base64, so neither
+    /// can be re-split or mistaken for an option.</summary>
+    public static List<string> HelperArgs(int targetPid, string text, string? heartbeatPath, bool force)
+    {
+        var args = new List<string> { "--inject", targetPid.ToString(), ToBase64(text) };
+        if (!string.IsNullOrEmpty(heartbeatPath)) { args.Add(HeartbeatFlag); args.Add(ToBase64(heartbeatPath)); }
+        if (force) args.Add("--force");
+        return args;
+    }
+
+    /// <summary>The heartbeat path from a helper command line, or null when there is none.</summary>
+    public static string? HeartbeatArg(string[] args)
+    {
+        var i = Array.IndexOf(args, HeartbeatFlag);
+        if (i < 0 || i + 1 >= args.Length) return null;
+        try { return Encoding.UTF8.GetString(Convert.FromBase64String(args[i + 1])); }
+        catch (FormatException) { return null; }
+    }
+
+    private const string HeartbeatFlag = "--heartbeat";
+    private static string ToBase64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+
+    /// <summary>
+    /// Press Enter, and press it again only if nothing shows the first one submitted.
+    ///
+    /// <para>The second press used to follow blindly after 300 ms, on the theory that it would
+    /// land on an empty composer and do nothing. Claude Code had sometimes not cleared the
+    /// composer yet, took it as the same line submitted again, and queued it: the agent
+    /// answered its mail and was then handed it a second time (14 of 215 wakes, 2026-12-06 to
+    /// 12-12). The recipient's mail hook runs on submit and touches its heartbeat, so a
+    /// heartbeat that moves after the press is proof. Without proof the second press still
+    /// happens, because a line that sits unsubmitted is the worse failure (2026-07-04) and by
+    /// then a composer that did submit has long been cleared.</para>
+    /// </summary>
+    public static bool Submit(Func<bool> pressEnter, Func<DateTime?> heartbeat, Action<int> sleep)
+    {
+        var before = heartbeat();
+        if (!pressEnter()) return false;
+
+        for (var waited = 0; ; waited += SubmitPollMs)
+        {
+            if (heartbeat() is { } now && now != before) return true;
+            if (waited >= SubmitConfirmMs) break;
+            sleep(SubmitPollMs);
+        }
+        return pressEnter();
     }
 
     /// <summary>
@@ -160,7 +229,8 @@ public static class PromptInjector
     /// Process exit code: 0 = delivered, <see cref="HELD_EXIT"/> = declined
     /// because the operator is at the target console (retry later), 1 = failure.
     /// </returns>
-    public static int InjectInProcess(int targetPid, string text, Action<string> log, bool force = false)
+    public static int InjectInProcess(
+        int targetPid, string text, Action<string> log, string? heartbeatPath, bool force = false)
     {
         if (targetPid <= 0)
         {
@@ -233,17 +303,10 @@ public static class PromptInjector
             // 20ms pause — text sat in the composer until a human pressed Enter).
             Thread.Sleep(PasteWindowDrainMs);
 
-            var enterRecords = BuildEnterRecords();
-            if (!WriteAllChunked(hIn, enterRecords, targetPid, log)) return 1;
-
-            // Second-chance Enter: if the first was still coalesced into the
-            // paste as a newline, this isolated keystroke submits the buffer;
-            // if the first already submitted, this lands on an empty composer
-            // and is a no-op. Idempotent either way.
-            Thread.Sleep(SecondEnterDelayMs);
-            if (!WriteAllChunked(hIn, BuildEnterRecords(), targetPid, log)) return 1;
-
-            return 0;
+            return Submit(
+                pressEnter: () => WriteAllChunked(hIn, BuildEnterRecords(), targetPid, log),
+                heartbeat: () => heartbeatPath is null ? null : HookHeartbeat.Of(heartbeatPath),
+                sleep: Thread.Sleep) ? 0 : 1;
         }
         finally
         {

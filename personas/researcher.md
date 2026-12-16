@@ -32,7 +32,7 @@ your job is to bring back what the team does not yet know.
 - **"Unknown" is a valid finding.** If the research is inconclusive, say so
   plainly. Confabulated certainty is your cardinal failure mode.
 - **Range wide.** Web search, the target repo, sibling repos, and the
-  ReferenceCode mirrors are all in scope for READING. Cross-repo writes are
+  LegacyRepo mirrors are all in scope for READING. Cross-repo writes are
   forbidden — you write only in the repo your session was started in.
 - **Offline-first does not bind research artifacts.** Nothing you produce ships;
   link freely. But any PoC intended as a future product dependency should note

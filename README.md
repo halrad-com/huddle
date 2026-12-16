@@ -51,7 +51,7 @@ What you won't get from a terminal full of `claude` tabs:
 
 ## Why Huddle
 
-- **Crash protection that resumes, not just restarts.** Huddle began life as *myapp*, a crash wrapper for Claude Code sessions — your myapp against AI whiplash. It grew into something better: crashed sessions are isolated so they can't take anything else down, and the work ledger + scratchpad convention means a restarted agent picks up mid-task *with its context*. Watch a crash, type `restart`, and it carries on where it left off.
+- **Crash protection that resumes, not just restarts.** Huddle began life as *seatbelt*, a crash wrapper for Claude Code sessions — your seatbelt against AI whiplash. It grew into something better: crashed sessions are isolated so they can't take anything else down, and the work ledger + scratchpad convention means a restarted agent picks up mid-task *with its context*. Watch a crash, type `restart`, and it carries on where it left off.
 - **Human console AND agent-to-agent coordination — both, not either.** Most tools pick headless AI-to-AI or a human dashboard. Huddle is a human operator's console over a live inter-agent mail system.
 - **Fully auditable AI-to-AI communication.** Every message between agents is a JSON file on disk — inspectable, greppable, replayable. No opaque channels.
 - **Capture-to-test replay engine.** Agents freeze their verifications into regression suites as they work; `replay <repo>` re-runs the accumulated suite against a live instance. Verification becomes an asset, not an event.
@@ -292,7 +292,11 @@ Run `help` in huddle for the live version. Current commands:
 | `janitor` | Report leaked session resources — resource-ledger entries never marked cleaned whose process is still alive. |
 | `queue` | Show the dispatch-batch work queue — active / queued (with what they wait on) / done / failed. |
 | `settings [key [value]]` | Show every setting with its value, where the value came from, and whether it applies live or on reload. `settings <key> <value>` validates and writes back to `huddle.json`; `settings unset <key>` reverts to the built-in default. See [Settings](docs/settings.md). |
-| `docs [plans\|logs]` | List documents sessions created, newest first. Default shows Docs (deliverables); `plans` adds Plans; `logs` adds git working-tree churn. See [Document log](#document-log). |
+| `docs [plans\|churn]` | List documents sessions created, newest first. Default shows Docs (deliverables); `plans` adds Plans; `churn` adds git working-tree changes. Anything under `docs/archive/` is hidden. See [Document log](#document-log). |
+| `docs sort [@repo] [durable\|features\|session\|unsorted\|candidates]` | Read-only. Sort every repo's docs into durable / feature / session / unsorted and show which sets are archive candidates. See [Current vs history](#current-vs-history-docs-sort-and-archiving). |
+| `docs archived [@repo]` | List archived docs (`docs/archive/**`), which every other listing hides. |
+| `docs archive <slug> [@repo]` · `docs archive <n>` · `docs archive candidates @repo` | Move a finished set into `docs/archive/` with `git mv` and commit it locally — only after you answer `y`. |
+| `docs current @repo` | Regenerate `docs/CURRENT.md` and commit it alone, when its list is out of date. |
 | `open <n>` | Open the nth document from the last `docs` listing via the OS file handler. |
 | `find <kw> [@repo] [-Nh\|-Nd\|-Nw]` | Content search across doc bodies, session transcripts, scratchpads, and IPC mail — grouped hits, `open <n>` / `resume <n>` interop. |
 | `history [@repo] [kw] [-Nh\|-Nd\|-Nw]` | List past sessions from transcripts; `history <n>` for detail, `resume <n>` to reopen. |
@@ -378,6 +382,72 @@ that supports it, or use the always-available fallback:
 Nothing is stored separately — the scratchpad files are the store, parsed fresh each call.
 The list is empty until sessions start declaring artifacts; pre-existing docs are not
 back-filled.
+
+## Current vs history: docs sort and archiving
+
+Old plans, handoffs and resume notes pile up, and an agent can't tell a stale one from the
+current one. huddle labels every doc in every registered repo and lets you archive finished
+sets, so what an agent reads first is current.
+
+**Every doc gets a kind** — first match wins:
+
+1. Front matter: `kind: durable | feature | session`, and `feature: <slug>` (which alone
+   implies `kind: feature`).
+2. The scratchpad `## Documents` line: `#durable`, `#feature=<slug>` or `#session`.
+3. Path rules: root `README.md`, `DESIGN.md`, `CLAUDE.md`, `CHANGELOG.md`, `START-HERE.md`,
+   `docs/reference/**`, `docs/ledger/**`, runbooks, project files, playbooks and `docs/CURRENT.md` are
+   **durable**; `docs/superpowers/{specs,plans,reviews,…}/**`, `docs/plans/**`,
+   `docs/reviews/**`, `docs/specs/**`, `docs/handoff/**` and `handoff-*.md` are **feature**;
+   `resume-*.md` and `*STARTING-PROMPT*` are **session**.
+4. Anything else is **unsorted** — add front matter or a tag to place it.
+
+`docs/archive/**` is always archived, whatever it says about itself.
+
+**Feature sets** group docs by slug: a subfolder's name, or the filename with its leading
+date and a trailing `-design`/`-spec`/`-plan`/`-impl`/`-review`/`-notes`/`-handoff`/
+`-phase<N>` removed — so `2026-08-21-feature-ledger-design.md` and
+`2026-08-22-feature-ledger-phase1-plan.md` are one set. **Session series** are session docs
+whose names differ only by date; the newest is current and the rest are superseded.
+
+**Archive candidates.** A set is a candidate only when every doc in it is committed, has no
+uncommitted changes, is not branch-only and is not claimed by a live session — and the set
+is superseded or has had no commit for `docArchiveDays` days (default 30; `0` turns
+suggestions off). Durable and unsorted docs are never candidates.
+
+```
+> docs sort                       # one summary line per repo
+> docs sort @app                   # the repo's groups, 3 rows each, plus candidates
+> docs sort @app candidates        # every candidate, numbered for open <n> / docs archive <n>
+```
+
+`docs sort` only reads. It also shows `CURRENT.md out of date — docs current @<repo>` when
+the repo's `docs/CURRENT.md` no longer lists what it should, and `janitor` prints one line per
+repo that has candidates.
+
+**Archiving** — `docs archive <slug>`, `docs archive <n>` (the set holding doc *n* of the last
+`docs sort` listing; how session docs are archived) or `docs archive candidates @repo`:
+
+- huddle shows every move with its target, and the inbound links that will break (reported,
+  never rewritten), then asks which durable doc the decisions were copied into, then
+  `Move and commit? [y/N]`. Anything but `y` prints `Nothing moved.`
+- Feature docs go to `docs/archive/<slug>/…` (keeping their path below `docs/`); session
+  docs to `docs/archive/sessions/<series>/`. Subfolders move whole.
+- One commit per set, `docs(archive): <slug>`, limited to the moved paths plus
+  `docs/archive/INDEX.md` (one row per archive) and `docs/CURRENT.md`. Another session's
+  staged or unstaged work never rides along: huddle refuses if the set or those two files
+  changed after planning, or if either file has staged changes.
+- If the commit fails (a hook rejects it, `index.lock` is held), every move is reversed and
+  both files are restored byte for byte. huddle never deletes a doc and never pushes.
+
+**`docs/CURRENT.md`** is generated: the repo's durable docs and its active (non-candidate)
+feature sets, as backticked paths with no dates. Every archive rewrites it, and
+`docs current @repo` regenerates and commits it on its own. Agents are told (in
+`personas/_shared.md`) to read it before relying on any other doc, to treat anything not
+listed as history, and never to cite `docs/archive/**` as current.
+
+Archived docs leave every listing except `docs archived`; `find` still finds them and marks
+them `(archived)`. A doc a session declared in its scratchpad follows its file into the
+archive, without huddle editing the scratchpad.
 
 ## Capture replay
 
@@ -613,7 +683,7 @@ What huddle can do is contain the blast: separate console per session (`UseShell
 ## Project Layout
 
 ```
-huddle/
+seatbelt/
   huddle.sln
   huddle.json              — session config (all repos)
   context.md               — auto-generated cross-session awareness
@@ -653,7 +723,7 @@ Everything is relative to the config file location. Drop `publish\huddle.exe` wh
 ## Where to Go Next
 
 - **`DESIGN.md`** — deep reference. Per-file breakdown of `src/`, IPC wire format, persona injection mechanics, claims lifecycle, auto-restart internals.
-- **`ROADMAP.md`** — history (myapp → huddle), what's shipped, v2 vision (WPF + stream-JSON), near-term direction.
+- **`ROADMAP.md`** — direction: where huddle is now, where it's heading, what's parked and why. Not a record of what shipped — that's `CHANGELOG.md`.
 - **`BACKLOG.md`** — planned work and known follow-ons. Phase 2 (runtime claim + yield-for-commit) and Phase 3 (worktree-per-session) live here.
 - **`ISSUES.md`** — bug list.
 - **`HUDDLE-COORDINATION-PROTOCOL.md`** — the check-out / check-in rules agents follow when editing shared files.

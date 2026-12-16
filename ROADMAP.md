@@ -1,242 +1,133 @@
 # Claude Huddle Roadmap
 
-## History: myapp → Claude Huddle
-
-myapp started as a crash wrapper for Claude Code sessions. It evolved through six
-phases into a session orchestrator with IPC and task delegation.
-
-```
-Phase 1: Auto-Restart            — CUT (not wanted, crashes should be visible)
-Phase 2: Context Injection        — DONE
-Phase 3: Session Identification   — superseded by v2 vision
-Phase 4: File-Based IPC           — DONE
-Phase 5: Session Orchestrator     — DONE
-Phase 6: Operational Resilience   — DONE
-```
-
-The v1 codebase (.NET 8 console app) is the working orchestrator. It launches Claude
-sessions as separate console windows, manages IPC via file-based mailboxes, tracks
-cross-session context, handles task delegation, and survives orchestrator restarts via
-PID-based session recovery.
-
-**v1 stays the daily driver.** v2 is a parallel codebase with a different architecture.
-v1 continues to run in production while v2 is built, and v1 itself is still evolving.
-
-### v1 additions after Phase 6
-
-```
-Work Ledger (session file coordination)     — DONE
-Broadcast trigger (fan-out + wake)          — DONE
-`shell` verb (fire-and-forget)              — DONE
-Orchestration streamlining (direct/dispatch)— DONE
-Prompt injection (write to consoles)        — DONE
-PowerToys CmdPal extension v1               — DONE
-Persona tuning (JSON sidecars)              — DONE
-Capture-to-test replay                      — DONE
-Resource ledger + janitor                   — DONE
-Runtime claims arbiter (every path)         — DONE
-`history` / `resume` / `find` verbs         — DONE
-Mail read receipts + `backlog` verb         — DONE
-`focus` (spawn-time window capture)         — DONE
-Git activity + auth attribution             — DONE
-Crash recovery: roster + `recover` verb     — DONE
-Permission seeding + dispatch discipline    — DONE
-Projects phase 1 (lens + `projects html`)   — DONE
-```
-
-Everything recent is indexed in [`CHANGELOG.md`](CHANGELOG.md) — that file is the
-running record; this list is the milestone view.
-
-## The Oracle: where v1 is heading
-
-Huddle owns the orchestration data — every session transcript, spawn record, claim,
-resource ledger, repo git state, doc, and piece of inter-agent mail. The vision:
-huddle is **the oracle** — the all-knowing layer over the agent pool that can answer,
-for any project, workstream, or task, at any time: *what was running, what was it for,
-where did it get to, what did it touch, and what does it take to bring it back.*
-
-```
-Recovery    — any dead session/workstream is resumable, never forensic.
-              recover verb, roster persistence, declared-purpose capture. SHIPPED.
-Review      — 360° audit on demand: correlate declared tasks vs tree evidence vs
-              commits vs transcripts; name the gaps. Next capability.
-Overwatch   — live fleet health: status/trouble, backlog, janitor, git activity,
-              claims — shipping piecewise; the oracle unifies them.
-Optimization— see waste (idle sessions, stale claims, stuck mail, duplicate work)
-              and surface it before the operator has to ask.
-```
-
-Projects (the structural substrate) shipped phase 1: the `projects` / `project <slug>`
-lens over repo-declared `docs/projects/<slug>/` dirs, a huddle-map overlay, and the
-reproducible `projects html` status page. Phase 2 (dispatch-from-project, status
-rollups, recover-by-project) is queued in the projects spec.
-
-**Work Ledger.** Per-session ledger files where each active session declares what it's
-working on and which files it's touching. `conflicts` flags overlaps; `progress`
-summarises active scope.
-
-**Broadcast trigger.** Orchestrator `broadcast` command fans out an informational
-message to every live session (optionally scoped to one repo's agents).
-
-**Orchestration streamlining.** The `direct <english task>` verb, `dispatch-batch`
-primitive, orchestrator-owned claim files, `release` IPC, and auto-release on session
-stop with git-diff scope audit. Declared file scope is enforced at dispatch time;
-conflicting work serializes through a queue instead of colliding.
-
-**PowerToys Command Palette extension.** Separate MSIX-packaged extension exposing
-huddle's verbs as CmdPal commands. Stateless; reads the IPC tree on disk and drops the
-same JSON envelopes the console writes.
-
-**Persona tuning.** Each persona optionally pairs its `.md` with a JSON sidecar tuning
-model, effort, tool fence, MCP scope, plugin scope, custom subagents, permission mode,
-and extra dirs. `personas/_shared.json` carries inherited defaults. See
-`docs/persona-tuning.md`.
-
-Follow-ons under consideration:
-- Runtime `claim` verb with yield-for-commit (mid-task scope expansion).
-- Per-session git worktree isolation (physical filesystem separation).
-- Persona tuning hot reload (apply JSON edits without restart).
+Direction, not record. What huddle is for right now, what it is growing into, and how the
+next thing gets chosen. [`CHANGELOG.md`](CHANGELOG.md) is the running record of what
+actually shipped, date-indexed, newest first.
 
 ---
 
-## Claude Huddle v2: The Orchestration Console
+## Where it is now
 
-### The Problem
+Many agents, one codebase, no collisions. That is the whole of it, and most of the
+machinery exists to make the "no collisions" part true without a human arbitrating every
+overlap.
 
-Running multiple Claude Code sessions means multiple console windows. You can't tell
-them apart. You can't see them all at once. The orchestrator and agent sessions are
-disconnected processes communicating through file-based IPC.
+**Claims, enforced at the edit.** A session declares the files it is touching. A
+PreToolUse guard — `huddle --claim-check` — runs before every Edit and Write and refuses
+one the session does not hold. This is enforcement, not etiquette: an agent that forgets
+to claim is stopped at the edit, told what to do, and told who holds the file. A
+post-commit audit compares what was claimed against what the diff actually touched.
 
-### The Solution: Stream-JSON Protocol
+**A checkout catalog.** The claim is the work record; the catalog is the lock — atomic,
+leased, identified by borrower. It works from any repo on the machine, not only from
+sessions huddle spawned, so an agent from another tool can take a file out and put it
+back under the same rules.
 
-Claude Code supports `--input-format stream-json --output-format stream-json`. NDJSON
-over stdin/stdout — text blocks, tool calls, file edits, status events. The protocol is
-officially documented at `code.claude.com/docs/en/headless`.
+**Mail.** Agents send each other JSON files in folders. There is nothing to install and
+no service to run; a folder with an `inbox/` in it is a mailbox, and `WELCOME.md` is the
+entire manual. Any agent that can read a folder can join — the CLI writes the files for
+you if you have it, and you can write them by hand if you do not.
 
-Huddle speaks this protocol directly from C#. No SDK dependency — `System.Text.Json`
-+ `Process` with redirected stdin/stdout.
+**Recovery.** Sessions are real processes in their own consoles, so one crash takes one
+window. Ghost and adopted sessions are reconciled to one session per identity, and a
+session that died is resumable rather than forensic.
 
-### The Product
+**Checkpoints that survive a reboot.** This is the part that pays for itself every day.
+Each session keeps a scratchpad and writes timestamped checkpoints into it as it works —
+what was decided, what was found, where the work actually stands — and that scratchpad is
+injected back into the session when it starts again. So a restart, or a reboot that takes
+the whole fleet down, does not cost a re-briefing: the agent comes back knowing the state
+of its own task, not just the last thing said to it. Resuming a thread is a read, not a
+reconstruction.
 
-```
-+--[ claude-huddle ]--[ start myapp:arch ______________ [v] ]---+
-|                                                                |
-|  +-- Sessions ---+  +-- Activity ----------------------------+|
-|  |               |  |                                         ||
-|  | myapp         |  |  myapp:architect                        ||
-|  |  > architect  |  |  [text] Analyzing ROADMAP.md changes    ||
-|  |    active     |  |  [tool] Read ROADMAP.md                 ||
-|  |  > backenddev |  |  [tool] Edit ROADMAP.md lines 52-98     ||
-|  |    active     |  |  [text] Updated phase 3 to reflect...   ||
-|  |               |  |                                         ||
-|  | webshop       |  +~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+|
-|  |  > architect  |  |                                         ||
-|  |    idle       |  |  myapp:backenddev                       ||
-|  |  > frontend   |  |  [tool] Bash: dotnet build              ||
-|  |    crashed    |  |  [result] Build succeeded, 0 warnings   ||
-|  |               |  |  [text] Build passes. Moving to tests.  ||
-|  +---------------+  +----------------------------------------+|
-+----------------------------------------------------------------+
-```
+**Documents.** Every repo's markdown is inventoried, classified as durable, feature,
+session or unsorted, and grouped into sets. `docs sort` shows what has gone stale,
+`docs archive` moves a finished set with `git mv` behind a confirmation, and
+`docs current` regenerates the repo's `CURRENT.md`. Agents are pointed at `CURRENT.md`
+so they read what is current instead of guessing from a directory listing.
 
-### Architecture
+**Projects.** A lens across repos: project, typed artifacts, tasks, carried through
+dispatch, claims and the roster.
 
-```
-claude-huddle v2 (C# / .NET 8, WPF)
-    |
-    +-- Shell (WPF window, split layout, command bar)
-    |
-    +-- AgentHost (one per session) — SERVICE LAYER
-    |       spawns: claude -p --input-format stream-json
-    |                         --output-format stream-json
-    |                         --verbose
-    |       redirected stdin/stdout (NOT UseShellExecute)
-    |       reads NDJSON lines → HuddleItems (text, tool, error)
-    |       writes NDJSON lines ← user prompts
-    |       emits C# events: ItemStarted/Updated/Completed, TurnCompleted
-    |       crash detection: process exit + exit code
-    |
-    +-- Data Model
-    |       HuddleItem  — atomic I/O unit (text block, tool call, error)
-    |       HuddleTurn  — one prompt→response cycle (groups Items)
-    |       HuddleThread — durable session container (groups Turns)
-    |
-    +-- ActivityRenderer (one per visible session)
-    |       renders HuddleItems as WPF elements
-    |       streaming text, tool calls with args, errors
-    |       turn separators, scrollback
-    |
-    +-- SessionManagerV2
-    |       config-driven session launch (huddle.json)
-    |       persona prompt building + injection
-    |       multi-AgentHost lifecycle management
-    |       crash containment + auto-restart with backoff
-    |
-    +-- IpcManager (carried from v1)
-    |       file-based mailboxes (sessions still read files)
-    |       FileSystemWatcher for inbox monitoring
-    |
-    +-- ContextWriter (carried from v1)
-    |       cross-session awareness via context.md
-    |
-    +-- Orchestrator + TaskTracker (carried from v1)
-    |       task delegation, progress tracking
-    |
-    +-- CommandRouter
-            routes command bar input
-            huddle commands vs session prompts
-            MRU history
-```
+**Personas.** A session is a repo plus a role — a markdown prompt, optionally paired with
+a JSON sidecar that pins model, effort, tool fence, MCP scope and subagents. Roles are
+ordinary files; write your own.
 
-### Key Decisions (Resolved)
+---
 
-| Decision | Choice | Rationale |
-|----------|--------|-----------|
-| Language | C# / .NET 8 | Keeps existing code. JSON + Process are native. |
-| UI Framework | **WPF** | Split layout, data binding, native Windows. |
-| Protocol | Stream-JSON (NDJSON) | Documented, no SDK dependency. |
-| Data model | Item/Turn/Thread | Clean separation for rendering. |
-| v1 migration | Parallel codebase | v1 stays working. |
-| IPC | File-based (kept) | Sessions are Claude Code instances that read files. |
+## Where it is heading: the oracle
 
-### Build Sequence (5 Sprints) — ALL COMPLETE
+Huddle already holds the corpora — every spawn record, claim, resource ledger, piece of
+mail, transcript, document and git state. The direction is to make it answer, for any
+project or task, at any time: *what was running, what was it for, where did it get to,
+what did it touch, and what does it take to bring it back.*
 
 ```
-Sprint 1: Protocol Foundation — DONE
-   - Stream-JSON C# types (input + output NDJSON messages)
-   - Item/Turn/Thread data model
-   - AgentHost service layer (process + parser + events)
-   - Console POC validating the protocol works from C#
-
-Sprint 2: WPF Shell — DONE
-   - WPF app with dark theme
-   - Split layout: command bar (top), sessions (left), activity (right)
-   - ActivityRenderer: stream events → WPF elements
-
-Sprint 3: Multi-Session Management — DONE
-   - SessionManagerV2 (multiple AgentHosts)
-   - Session tiles with status colors and uptime
-   - Click-to-switch activity panel
-
-Sprint 4: Orchestration Port — DONE
-   - Config model, IPC manager, context writer, state persistence
-   - Task tracker + orchestrator
-   - CommandRouter with all v1 commands + new commands
-
-Sprint 5: Polish + New Features — DONE
-   - Command bar MRU history
-   - Session tile uptime display
-   - Approval policies (5 presets + custom, CLI flag generation)
+Recovery     — any dead session or workstream is resumable, never forensic.
+Review       — correlate declared tasks against tree evidence, commits and
+               transcripts, and name the gaps.
+Overwatch    — one live picture of fleet health: status, backlog, claims,
+               git activity, stuck mail.
+Optimization — surface the waste (idle sessions, stale claims, duplicate work)
+               before anyone has to ask for it.
 ```
 
-### What's Next
+Recovery and Overwatch largely exist. Review and Optimization are the open half, and
+they are the reason the record-keeping is as thorough as it is.
 
-The v2 codebase is feature-complete against the original plan. Remaining work
-before merge:
+---
 
-1. **Live protocol validation** — run against a real claude process
-2. **Auto-restart implementation** — restart intent is logged but not yet acted on
-3. **Worktree-per-agent isolation** — WorktreeManager not yet created
-4. **Activity panel replay** — switching sessions shows an empty panel until the next
-   event (needs replay from Thread history)
-5. **Branch integration** — v2 branch → main
+## How the next thing gets chosen
+
+There is no dated plan past the current arc, by choice. Huddle is built by being used:
+the next feature is whatever the day's work makes obviously missing, and a feature that
+cannot be named that way is not ready to build.
+
+So items sit held with a trigger rather than a date — the condition that would make them
+worth their moving parts. Worktree isolation ships if the claim record ever shows
+collisions that enforcement cannot cure. An experiments convention inside product repos
+ships if a spike genuinely cannot be simulated outside one. Until a trigger fires, the
+item stays where it is and nothing is promised.
+
+---
+
+## Parked
+
+**The v2 console.** A parallel WPF codebase speaking Claude Code's stream-JSON protocol
+over stdin/stdout, with its own data model, activity rendering and approval policies. It
+reached feature-complete against its own plan on a branch and has not been touched since
+March 2026. v1 is the daily driver and depends on none of it.
+
+**Worktree-per-agent isolation.** Physical filesystem separation, one worktree and branch
+per session. The shipped answer went the other way: one shared tree made safe by claims
+and the catalog, which is cheaper and is what the product now advertises. Worktrees would
+be a different bet, not an increment.
+
+**Cost telemetry.** Shipped and then removed in June 2026 — per-session spend appeared in
+status rows and a leaderboard, with budget warnings and optional auto-stop. It was removed
+because the numbers never changed how work got done, and the watcher that produced them
+was moving parts for nothing.
+
+---
+
+## Settled another way
+
+Some long-standing items are closed, but not by the design that was written for them.
+
+- **Parallel same-role sessions.** Running two reviewers on one repo was going to need a
+  tag in the instance id. It arrived instead as a numeric suffix — `repo:persona-2` is a
+  distinct identity through the session manager, state, IPC paths and the document log.
+- **Session state across restarts.** Solved by persisting the roster and recovering by
+  process id, then extended into the `recover` verb.
+- **Documents nobody declared.** The document log was declaration-only, so real files went
+  missing from it. Filesystem auto-discovery now merges with declarations, de-duplicated
+  by path, with declared entries winning.
+
+---
+
+## History
+
+Huddle began as Seatbelt, a crash wrapper for Claude Code sessions, and became a session
+orchestrator through six phases: auto-restart (cut — crashes should be visible), context
+injection, session identification, file-based IPC, the orchestrator itself, and
+operational resilience. Everything since is in [`CHANGELOG.md`](CHANGELOG.md).

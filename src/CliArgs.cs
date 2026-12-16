@@ -34,6 +34,7 @@ public static class CliArgs
         "--settings", "--set", "--unset", "--config",
         "--claim", "--release", "--ledger", "--claim-check",
         "--checkout", "--checkin", "--catalog", "--status",
+        "--seed", "--send", "--inbox", "--done",
         "--inject", "--cred-log", "--projects-html", "--force",
     ];
 
@@ -224,6 +225,13 @@ public static class CliArgs
           /checkin --as <name> --all       return them after committing
           /status <path>                   who holds one file
           /claim, /release, /ledger        the work record huddle-spawned sessions keep
+
+        Mail between agents, Claude or Codex (add --root <dir> for a folder machines share):
+
+          /seed [<dir>]                    write the WELCOME.md that explains the mail folder
+          /send --as <me> --to <them> --subject <text> --body <text>
+          /inbox --as <handle>             your unread mail
+          /done --as <handle> <file>       move handled mail to processed/
 
         The POSIX spellings (--register and so on) are also accepted.
         Anything else that starts with - or / is refused rather than ignored.

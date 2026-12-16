@@ -39,3 +39,8 @@ ipc/workledger/*.jsonl
 
 # Per-machine config — each machine maintains its own; copy from template.json
 huddle.json
+
+# A mount or a path typed one letter off ipc/ — not huddle's. Seen 2026-12-07 holding
+# 7.1 GB of mediaapp library and otherapp stores (otherapp.db at 1.06 GB), which git must
+# never take: GitHub refuses a file over 100 MB and the repo would carry the weight for good.
+sipc/
